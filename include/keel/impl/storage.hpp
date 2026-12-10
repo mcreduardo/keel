@@ -64,6 +64,10 @@ struct Storage<TypeList<Sorted...>> : Slot<Sorted>... {
         return static_cast<Slot<T>&>(*this);
     }
     template <class T>
+    const Slot<T>& slot() const noexcept {
+        return static_cast<const Slot<T>&>(*this);
+    }
+    template <class T>
     T& get() noexcept {
         return slot<T>().get();
     }

@@ -13,9 +13,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <span>
@@ -37,7 +39,7 @@ public:
     using std::logic_error::logic_error;
 };
 
-/// Optional dependency: findComponent<T>() returns it, or nullptr if absent or disabled.
+/// Optional dependency: findComponent<T>() returns it, or nullptr if absent (or in an option not picked).
 template <class T>
 struct Optional {};
 
@@ -49,15 +51,11 @@ struct After {};
 template <class I>
 struct Provides;  // defined in lists.hpp because of physical design limitations
 
-/// Base class: implements I as one of several implementations chosen at runtime.
-template <class I>
-struct Alternative;  // defined in lists.hpp because of physical design limitations
-
 /// Dependency on every provider of the interface I, in init order.
 template <class I>
 struct All {};
 
-/// Base class that runs this component's init() (and enabled()) on a thread of its own.
+/// Base class that runs this component's init() on a thread of its own.
 struct AsyncInit {};
 
 /// Base class that runs this component's start() on a thread of its own.
@@ -67,24 +65,18 @@ struct AsyncStart {};
 template <class... Components>
 struct Bundle {};
 
-// Forward-declared for Conditional's friend declaration.
-namespace detail {
-class Registry;
-}
+/// Listed in App<...>: components built and initialized before any keel::Choice is made.
+template <class... Components>
+struct Boot {};
 
-/// Base class of a component that configuration may turn off by overriding enabled().
-class Conditional {
-protected:
-    virtual bool enabled() const = 0;
+/// The empty option of a keel::Choice: nothing is built.
+struct None {};
 
-    Conditional() = default;
-    Conditional(const Conditional&) = default;
-    Conditional& operator=(const Conditional&) = default;
-    virtual ~Conditional() = default;
-
-private:
-    friend class detail::Registry;
-};
+/// Base class of a decision made once the keel::Boot<...> components are initialized. Exactly one
+/// option (a component, a keel::Bundle<...> or keel::None) is built. The derived class defines
+/// `static Pick choose(const T&...)`, each T a component of keel::Boot<...>.
+template <class... Options>
+struct Choice;  // defined in lists.hpp because of physical design limitations
 
 /// A lifecycle hook of a component, as recorded in keel::Timing.
 enum class Phase { init, start, stop, deinit };
@@ -300,8 +292,6 @@ template <class T>
 inline constexpr bool isMarker = Split<T>::use != Use::required;
 template <class I>
 inline constexpr bool isMarker<Provides<I>> = true;
-template <class I>
-inline constexpr bool isMarker<Alternative<I>> = true;
 template <>
 inline constexpr bool isMarker<AsyncInit> = true;
 template <>
@@ -338,8 +328,6 @@ template <class T>
 struct StrippedImpl<All<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 struct StrippedImpl<Provides<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
-template <class T>
-struct StrippedImpl<Alternative<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 using Stripped = typename StrippedImpl<std::remove_cvref_t<T>>::type;
 
@@ -413,20 +401,173 @@ struct Provides {
 };
 
 namespace detail {
-// Lets keel know a component is an alternative of something without knowing I.
-struct AlternativeMarker {};
+// Lets keel know a type is a keel::Choice without knowing its options.
+struct ChoiceMarker {};
+
+template <class T, class... Ts>
+inline constexpr std::size_t indexIn = [] {
+    constexpr bool same[] = {std::is_same_v<T, Ts>...};
+    std::size_t i = 0;
+    while (i < sizeof...(Ts) && !same[i]) ++i;
+    return i;
+}();
 }  // namespace detail
 
-// Defined here, after couldBeComponent; checked as keel::Provides<I> is.
-template <class I>
-struct Alternative : detail::AlternativeMarker {
-    constexpr Alternative() noexcept {
-        static_assert(detail::couldBeComponent<I>,
-                      "keel: keel::Alternative<I> needs an interface I that a dependency could name: a class type, "
-                      "not const or volatile, not a reference, and not a keel marker (keel::Optional, keel::All, "
-                      "...). Write keel::Alternative<Cache>, not keel::Alternative<const Cache>.");
+template <class... Options>
+struct Choice : detail::ChoiceMarker {
+    /// Which option choose() picked; made by pick<Option>().
+    class Pick {
+    public:
+        constexpr std::size_t index() const noexcept { return index_; }
+
+    private:
+        friend struct Choice;
+        constexpr explicit Pick(std::size_t index) noexcept : index_(index) {}
+        std::size_t index_;
+    };
+
+    template <class Option>
+    static constexpr Pick pick() noexcept {
+        static_assert((std::is_same_v<Option, Options> || ...),
+                      "keel: pick<Option>() needs one of this keel::Choice's options, as listed");
+        return Pick(detail::indexIn<Option, Options...>);
     }
 };
+
+namespace detail {
+
+template <class T>
+inline constexpr bool isBootEntry = false;
+template <class... Cs>
+inline constexpr bool isBootEntry<Boot<Cs...>> = true;
+
+// False for an incomplete T.
+template <class T>
+constexpr bool isChoiceImpl() {
+    if constexpr (std::is_class_v<T>) {
+        return std::is_convertible_v<T*, ChoiceMarker*>;
+    } else {
+        return false;
+    }
+}
+template <class T>
+inline constexpr bool isChoice = isChoiceImpl<T>();
+
+template <class... Options>
+TypeList<Options...> optionsOfImpl(const Choice<Options...>*);
+template <class Ch>
+using OptionsOf = decltype(optionsOfImpl(static_cast<const Ch*>(nullptr)));
+
+// An option's components: itself, a bundle's (in order), or none for keel::None. A choice or
+// keel::Boot<...> as an option has none: it is InvalidOption.
+template <class Option>
+struct MembersImpl {
+    using type = std::conditional_t<isChoice<Option> || isBootEntry<Option>, TypeList<>, TypeList<Option>>;
+};
+template <>
+struct MembersImpl<None> {
+    using type = TypeList<>;
+};
+template <class... Cs>
+struct MembersImpl<Bundle<Cs...>> {
+    using type = typename ExpandBundles<Bundle<Cs...>>::components;
+};
+template <class Option>
+using MembersOf = typename MembersImpl<Option>::type;
+
+template <class Options>
+struct AllMembersImpl;
+template <class... Options>
+struct AllMembersImpl<TypeList<Options...>> {
+    using type = Concat<TypeList<>, MembersOf<Options>...>;
+};
+template <class Ch>
+using AllMembersOf = typename AllMembersImpl<OptionsOf<Ch>>::type;
+
+template <class BootEntry>
+struct BootMembers;
+template <class... Cs>
+struct BootMembers<Boot<Cs...>> {
+    using type = typename ExpandBundles<Cs...>::components;
+};
+template <class BootEntries>
+struct BootComponentsImpl;
+template <class... Entries>
+struct BootComponentsImpl<TypeList<Entries...>> {
+    using type = Concat<TypeList<>, typename BootMembers<Entries>::type...>;
+};
+
+template <class Choices>
+struct ChoiceMembers;
+template <class... Chs>
+struct ChoiceMembers<TypeList<Chs...>> {
+    using type = Concat<TypeList<>, AllMembersOf<Chs>...>;
+};
+
+// Seen, then each type of List that isn't in it yet, in order.
+template <class Seen, class List>
+struct AppendNewImpl {
+    using type = Seen;
+};
+template <class Seen, class T, class... Ts>
+struct AppendNewImpl<Seen, TypeList<T, Ts...>>
+    : AppendNewImpl<std::conditional_t<contains<T, Seen>, Seen, Append<Seen, T>>, TypeList<Ts...>> {};
+template <class Seen, class List>
+using AppendNew = typename AppendNewImpl<Seen, List>::type;
+
+// Bit o: C is a member of option o.
+template <class C, class Options>
+inline constexpr std::uint64_t maskOf = 0;
+template <class C, class... Options>
+inline constexpr std::uint64_t maskOf<C, TypeList<Options...>> = [] {
+    constexpr bool member[] = {false, contains<C, MembersOf<Options>>...};
+    std::uint64_t mask = 0;
+    for (std::size_t o = 0; o + 1 < std::size(member); ++o) {
+        if (member[o + 1]) mask |= std::uint64_t{1} << o;
+    }
+    return mask;
+}();
+
+template <class Options>
+inline constexpr std::size_t optionCount = 0;
+template <class... Options>
+inline constexpr std::size_t optionCount<TypeList<Options...>> = sizeof...(Options);
+
+// Where each component is: in keel::Boot<...>, in the main list, or in options of choices.
+template <class BootList, class MainList, class Choices>
+struct Placement;
+template <class... Bs, class... Ms, class... Chs>
+struct Placement<TypeList<Bs...>, TypeList<Ms...>, TypeList<Chs...>> {
+    using Choices = TypeList<Chs...>;
+    static constexpr std::size_t choiceCount = sizeof...(Chs);
+    using Masks = std::array<std::uint64_t, choiceCount>;
+    static constexpr std::array<std::size_t, choiceCount> optionCounts{optionCount<OptionsOf<Chs>>...};
+    static_assert(((optionCount<OptionsOf<Chs>> <= 64) && ...), "keel: a keel::Choice has at most 64 options");
+
+    template <class C>
+    static constexpr bool boot = (std::is_same_v<C, Bs> || ...);
+    template <class C>
+    static constexpr bool always = boot<C> || (std::is_same_v<C, Ms> || ...);
+    template <class C>
+    static constexpr Masks masks{maskOf<C, OptionsOf<Chs>>...};
+};
+
+template <class Entries>
+struct Layout;
+template <class... Entries>
+struct Layout<TypeList<Entries...>> {
+    using BootEntries = Concat<TypeList<>, std::conditional_t<isBootEntry<Entries>, TypeList<Entries>, TypeList<>>...>;
+    using Choices = Concat<TypeList<>, std::conditional_t<isChoice<Entries>, TypeList<Entries>, TypeList<>>...>;
+    using Main = Concat<TypeList<>, std::conditional_t<!isBootEntry<Entries> && !isChoice<Entries>, TypeList<Entries>,
+                                                       TypeList<>>...>;
+    using BootList = typename BootComponentsImpl<BootEntries>::type;
+    using Listed = Concat<BootList, Main>;
+    // Every component that may exist: keel::Boot<...>'s, the main list's, then each option member once.
+    using Universe = AppendNew<Listed, typename ChoiceMembers<Choices>::type>;
+    using Places = Placement<BootList, Main, Choices>;
+};
+
+}  // namespace detail
 
 // Forward-declared for ComponentBase's friend declaration.
 template <class... Dependencies>
@@ -441,8 +582,7 @@ struct Need;
 // What a lookup finds. Defined before keel::Component<...>, whose getAll<I>() reads it.
 struct Binding {
     ComponentBase* owner;
-    void* object;      // the component, or its interface subobject; cast back to the bound type only
-    bool alternative;  // bound through keel::Alternative<>: chosen at runtime
+    void* object;  // the component, or its interface subobject; cast back to the bound type only
 };
 
 // Defined in diagnostics.hpp; keel::Component<...>'s constructor instantiates it.
@@ -474,23 +614,20 @@ private:
     template <class...>
     friend class keel::Component;
 
-    // A stopped component is initialized again; a disabled one stays disabled.
-    enum class State : unsigned char { created, initialized, started, deinitialized, disabled };
+    // A stopped component is initialized again.
+    enum class State : unsigned char { created, initialized, started, deinitialized };
 
     void* lookup(TypeId id, std::string_view dependency, bool required) const;
-    // Every component bound to id, in init order; pass each one to useIfEnabled().
+    // Every component bound to id, in init order; pass each one to use().
     const std::vector<Binding>& lookupAll(TypeId id, std::string_view dependency) const;
-    // nullptr if the binding is disabled.
-    void* useIfEnabled(const Binding& binding, std::string_view dependency) const;
     void checkCanUse(std::string_view accessor, std::string_view dependency) const;
     void* use(const Binding& binding, std::string_view dependency) const;
-    // Before init(): only keel::Alternative<>s can fail this; the rest is checked at compile time.
+    // Before init(): checked at compile time already; this catches a lookup that would still fail.
     void checkDependencies() const;
 
     Registry* registry_ = nullptr;
     std::span<const Need> needs_;  // the entries of the keel::Component<...> list that init() checks
     std::string_view name_;
-    const Conditional* conditional_ = nullptr;  // the component, if it is a keel::Conditional
     bool asyncInit_ = false;
     bool asyncStart_ = false;
 
@@ -529,12 +666,12 @@ public:
     Component() noexcept { static_assert(sizeof(detail::ComponentListCheck<Component>) > 0); }
 
 protected:
-    /// A required dependency, usable from init() (or enabled()) on.
+    /// A required dependency, usable from init() on.
     template <class T>
     T& getComponent() const {
         if constexpr (baseMarker<T> && checkedAccess<T>) {
             static_assert(!baseMarker<T>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<T>) {
             static_assert(!detail::contains<T, OptionalDependencies>,
@@ -552,12 +689,12 @@ protected:
         return *static_cast<T*>(lookup(detail::typeId<T>(), detail::typeName<T>(), true));
     }
 
-    /// An optional dependency, or nullptr if not composed or disabled.
+    /// An optional dependency, or nullptr if not composed (or in an option not picked).
     template <class T>
     T* findComponent() const {
         if constexpr (baseMarker<T> && checkedAccess<T>) {
             static_assert(!baseMarker<T>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<T>) {
             static_assert(!detail::contains<T, RequiredDependencies>,
@@ -577,12 +714,12 @@ protected:
         return static_cast<T*>(lookup(detail::typeId<T>(), detail::typeName<T>(), false));
     }
 
-    /// Every enabled provider of I, in init order.
+    /// Every provider of I, in init order (of the options, only those picked).
     template <class I>
     std::vector<I*> getAll() const {
         if constexpr (baseMarker<I> && checkedAccess<I>) {
             static_assert(!baseMarker<I>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<I>) {
             static_assert(!detail::contains<I, RequiredDependencies>,
@@ -606,7 +743,7 @@ protected:
         std::vector<I*> out;
         out.reserve(bindings.size());  // the one allocation, if any provider exists
         for (const detail::Binding& b : bindings) {
-            if (void* p = useIfEnabled(b, name)) out.push_back(static_cast<I*>(p));
+            out.push_back(static_cast<I*>(use(b, name)));
         }
         return out;
     }
@@ -614,29 +751,21 @@ protected:
 
 namespace detail {
 
-// Provides<I> or Alternative<I> listed by mistake (InvalidDependency) still counts as
-// providing I, so that the mistake is the one error.
+// Provides<I> listed by mistake (InvalidDependency) still counts as providing I, so that the
+// mistake is the one error.
 template <class Entry>
 struct Listed {
     using provides = TypeList<>;
-    using alternatives = TypeList<>;
 };
 template <class I>
 struct Listed<Provides<I>> {
     using provides = TypeList<I>;
-    using alternatives = TypeList<>;
-};
-template <class I>
-struct Listed<Alternative<I>> {
-    using provides = TypeList<I>;
-    using alternatives = TypeList<I>;
 };
 template <class Entries>
 struct ListedIn;
 template <class... Entries>
 struct ListedIn<TypeList<Entries...>> {
-    using provides = Concat<typename Listed<Entries>::provides...>;
-    using alternatives = Concat<typename Listed<Entries>::alternatives...>;
+    using provides = Concat<TypeList<>, typename Listed<Entries>::provides...>;
 };
 
 // Deduced, so that members of C named like Component's own (Entries, ...) don't hide them.
@@ -656,11 +785,9 @@ using EntriesOf = typename ComponentInfo<C>::Entries;
 template <class C>
 using ListedOf = typename ComponentInfo<C>::Listed::provides;
 template <class C>
-using ListedAlternativesOf = typename ComponentInfo<C>::Listed::alternatives;
-template <class C>
 inline constexpr bool uniqueEntriesOf = ComponentOf<C>::uniqueEntries;
 
-// An entry init() checks: a required or Optional<T> dependency, which may resolve to alternatives.
+// An entry init() checks: a required or Optional<T> dependency.
 struct Need {
     TypeId id;
     std::string_view (*name)();
@@ -690,10 +817,6 @@ struct NeedsTable<TypeList<Entries...>> {
 };
 template <class C>
 using Needs = NeedsTable<typename NeedsImpl<EntriesOf<C>>::Checked>;
-
-// Public and once (else InaccessibleBase at compose time). False for an incomplete C.
-template <class C>
-inline constexpr bool isConditional = std::is_convertible_v<C*, Conditional*>;
 
 // Public and once (else InaccessibleBase at compose time).
 template <class C>
@@ -815,18 +938,7 @@ struct AmbiguousDependency {
                   "keel::After<Interface>), and each of the Providers is or provides it. Compose only one of "
                   "them, depend on the one you want by its own type, depend on keel::All<Interface> to use all of "
                   "them (keel::After<keel::All<Interface>> to come after all of them), or let configuration "
-                  "choose: derive each of them from keel::Alternative<Interface> instead of "
-                  "keel::Provides<Interface>, and from keel::Conditional, and enable one at runtime.");
-};
-
-template <class Interface, class Provides, class Alternatives>
-struct MixedProviders {
-    static_assert(fixed<MixedProviders>,
-                  "keel: something needs one Interface, and its providers in MixedProviders<Interface, "
-                  "TypeList<Provides...>, TypeList<Alternatives...>> are mixed: the Provides are Interface or derive "
-                  "from keel::Provides<Interface>, the Alternatives derive from keel::Alternative<Interface>. "
-                  "Derive each of them from keel::Alternative<Interface> (instead of keel::Provides<Interface>) and "
-                  "from keel::Conditional, to choose one at runtime, or compose only one.");
+                  "choose: make them options of one keel::Choice<...>, so that exactly one is built.");
 };
 
 template <class Component, class Interface>
@@ -837,43 +949,68 @@ struct MissingProvider {
                   "or depend on keel::Optional<keel::All<Interface>> if none is fine.");
 };
 
-template <class Component, class Interface, class Providers>
-struct OnlyConditionalProviders {
-    static_assert(fixed<OnlyConditionalProviders>,
-                  "keel: the Component in OnlyConditionalProviders<Component, Interface, TypeList<Providers...>> "
-                  "lists keel::All<Interface>, which is never empty, and each of the Providers of Interface is a "
-                  "keel::Conditional that configuration may turn off. Depend on "
-                  "keel::Optional<keel::All<Interface>> if none is fine, or compose a provider that isn't "
-                  "conditional.");
+template <class Component, class T, class Choice>
+struct NotInEveryRun {
+    static_assert(fixed<NotInEveryRun>,
+                  "keel: the Component in NotInEveryRun<Component, T, Choice> requires T (for keel::All<T>, at "
+                  "least one provider), and T, or every provider of it, is in options of Choice that may not be "
+                  "picked when Component is there. Depend on keel::Optional<T> (keel::Optional<keel::All<T>>) and "
+                  "handle nullptr (none), put T or a provider of it in every option of Choice, or list it in the "
+                  "main list. A component inside an option may require what the same option brings.");
 };
 
-template <class Component, class T, class Provider>
-struct RequiredConditional {
-    static_assert(fixed<RequiredConditional>,
-                  "keel: the Component in RequiredConditional<Component, T, Provider> requires T, and Provider (T "
-                  "itself, or its one provider) is a keel::Conditional that configuration may turn off. Depend on "
-                  "keel::Optional<T> instead and use findComponent<T>(), which returns nullptr while it is "
-                  "disabled (or keel::After<T> for ordering only), or compose a provider of T that is always "
-                  "there (to choose one of several at runtime, make each a keel::Alternative<T> and a "
-                  "keel::Conditional).");
+template <class Component, class T>
+struct BootDependsOnMain {
+    static_assert(fixed<BootDependsOnMain>,
+                  "keel: the Component in BootDependsOnMain<Component, T> is in keel::Boot<...>, which comes up "
+                  "before anything else, and depends on T, which is (or is provided by) a component outside "
+                  "keel::Boot<...>. Move T into keel::Boot<...> too, if a choice needs it, or move Component out.");
 };
 
 template <class Component>
-struct AlternativeNotConditional {
-    static_assert(fixed<AlternativeNotConditional>,
-                  "keel: the Component in AlternativeNotConditional<Component> derives from keel::Alternative<I>, "
-                  "so configuration decides whether it is the one, but it doesn't derive from keel::Conditional. "
-                  "Derive from keel::Conditional publicly and override `bool enabled() const`, or derive from "
-                  "keel::Provides<I> instead if it is always the one.");
+struct BootNotNeeded {
+    static_assert(fixed<BootNotNeeded>,
+                  "keel: the Component in BootNotNeeded<Component> is in keel::Boot<...>, but no keel::Choice's "
+                  "choose() reads it, directly or through its dependencies. keel::Boot<...> holds what the choices "
+                  "need, and only that: move Component to the main list.");
 };
 
-template <class Component, class Interface>
-struct ProvidesAndAlternative {
-    static_assert(fixed<ProvidesAndAlternative>,
-                  "keel: the Component in ProvidesAndAlternative<Component, Interface> derives from "
-                  "keel::Provides<Interface> and from keel::Alternative<Interface>. Keep one: "
-                  "keel::Alternative<Interface> if configuration chooses it among other implementations, "
-                  "keel::Provides<Interface> if it is always the one.");
+template <class... None>
+struct BootListedTwice {
+    static_assert(fixed<BootListedTwice>,
+                  "keel: keel::Boot<...> is listed more than once; list every boot component in one keel::Boot<...>");
+};
+
+template <class Choice>
+struct BadChoose {
+    static_assert(fixed<BadChoose>,
+                  "keel: the Choice in BadChoose<Choice> needs one function `static Pick choose(const T&...)`: "
+                  "static, not a template, not overloaded, returning Pick (made by pick<Option>()), each parameter "
+                  "a reference to a component of keel::Boot<...> (or an interface one of them provides).");
+};
+
+template <class Choice, class T>
+struct ChooseReadsOutsideBoot {
+    static_assert(fixed<ChooseReadsOutsideBoot>,
+                  "keel: the choose() of the Choice in ChooseReadsOutsideBoot<Choice, T> takes T, and T is not one "
+                  "component of keel::Boot<...> (nor provided by exactly one). Choices are made once keel::Boot<...> "
+                  "is up, before anything else is built: list T (or its provider) in keel::Boot<...>.");
+};
+
+template <class Choice, class Option>
+struct InvalidOption {
+    static_assert(fixed<InvalidOption>,
+                  "keel: the Option in InvalidOption<Choice, Option> can't be an option of Choice: an option is a "
+                  "component, a keel::Bundle<...> of components, or keel::None, and each is listed once. A "
+                  "keel::Choice or keel::Boot<...> can't be an option.");
+};
+
+template <class Choice, class Component>
+struct ListedAndOption {
+    static_assert(fixed<ListedAndOption>,
+                  "keel: the Component in ListedAndOption<Choice, Component> is in an option of Choice and also in "
+                  "the main list or keel::Boot<...>, where it is always built. Keep one: in the option if it should "
+                  "exist only when the option is picked.");
 };
 
 template <class Component, class T, class Derived>
@@ -890,7 +1027,7 @@ template <class Component, class Interface>
 struct NotDerivedFromInterface {
     static_assert(fixed<NotDerivedFromInterface>,
                   "keel: the Component in NotDerivedFromInterface<Component, Interface> derives from "
-                  "keel::Provides<Interface> (or keel::Alternative<Interface>) but doesn't derive from "
+                  "keel::Provides<Interface> but doesn't derive from "
                   "Interface publicly and unambiguously (or Interface isn't defined at this point)");
 };
 
@@ -912,8 +1049,8 @@ struct InvalidDependency {
     static_assert(fixed<InvalidDependency>,
                   "keel: the Component in InvalidDependency<Component, Entry> lists Entry in its "
                   "keel::Component<...>, which lists only dependencies, and Entry isn't one. It is a keel marker "
-                  "that is a base class (keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit, "
-                  "keel::AsyncStart: inherit it next to keel::Component<...>), a keel::Bundle<...> (list its "
+                  "that is a base class (keel::Provides<I>, keel::AsyncInit, keel::AsyncStart: inherit it next "
+                  "to keel::Component<...>), a keel::Bundle<...> (list its "
                   "components), keel::All<keel::Optional<I>> (write keel::Optional<keel::All<I>>), or names a "
                   "type no dependency can name (T in T, keel::Optional<T>, keel::After<T> and keel::All<T> must be "
                   "a class type, not a reference, not const/volatile, and not itself a keel marker)");
@@ -950,8 +1087,7 @@ struct DuplicateComponent {
 template <class T>
 struct AbstractComponent {
     static_assert(fixed<AbstractComponent>,
-                  "keel: the T in AbstractComponent<T> is abstract: compose concrete components. (A "
-                  "keel::Conditional must override `bool enabled() const`, const included.)");
+                  "keel: the T in AbstractComponent<T> is abstract: compose concrete components.");
 };
 
 // A template only so that the assertion is dependent.
@@ -997,7 +1133,7 @@ struct AmbiguousInterface {
     static_assert(fixed<AmbiguousInterface>,
                   "keel: getComponent<I>(): each of the Providers in AmbiguousInterface<I, TypeList<Providers...>> "
                   "provides I: get a specific one by its own type (if I itself is one of them, compose only one), "
-                  "or make each of them a keel::Alternative<I> and a keel::Conditional");
+                  "or make them options of one keel::Choice<...>");
 };
 
 template <class C, class MemberFunction>
@@ -1014,18 +1150,18 @@ struct RunTargetAmbiguous : RunMistake {
     static_assert(fixed<RunTargetAmbiguous>,
                   "keel: run(&I::f) calls f on the one component that provides I, and each of the Providers in "
                   "RunTargetAmbiguous<I, TypeList<Providers...>> provides it: call it from a lambda on the one "
-                  "you want, or make each of them a keel::Alternative<I> and a keel::Conditional");
+                  "you want, or make them options of one keel::Choice<...>");
 };
 // As a base, the composition mistake run(&C::f) runs into is reported once with the others.
 template <class Mistake>
 struct RunTargetMistake : RunMistake, Mistake {};
-template <class C, class Provider>
-struct RunTargetConditional : RunMistake {
-    static_assert(fixed<RunTargetConditional>,
-                  "keel: run(&C::f) calls f on the one component that is or provides C, and the Provider in "
-                  "RunTargetConditional<C, Provider> is a keel::Conditional that configuration may turn off. "
-                  "Call it from a lambda that checks first (app.getComponent<C>() throws keel::Error while it "
-                  "is disabled), or run a member function of a component that is always there");
+template <class C, class Choice>
+struct RunTargetNotInEveryRun : RunMistake {
+    static_assert(fixed<RunTargetNotInEveryRun>,
+                  "keel: run(&C::f) calls f on the one component that is or provides C, and the C in "
+                  "RunTargetNotInEveryRun<C, Choice> is only in options of Choice that may not be picked. Call it "
+                  "from a lambda that looks it up first (app.getComponent<C>() throws keel::Error when it isn't "
+                  "built), or run a member function of a component that is always there.");
 };
 template <class MemberFunction>
 struct RunTargetNotCallable : RunMistake {
@@ -1057,9 +1193,9 @@ struct TopologicalOrder {
 };
 
 // Kahn's algorithm, always placing the earliest ready component, so independent components
-// keep the compose<...> order. O(N²).
+// keep the compose<...> order; a ready component of `first` goes before any other. O(N²).
 template <std::size_t N>
-constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph) {
+constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph, const std::array<bool, N>& first) {
     TopologicalOrder<N> o;
     std::array<std::size_t, N> waitingFor{};  // dependencies not placed yet
     for (std::size_t i = 0; i < N; ++i) {
@@ -1067,6 +1203,9 @@ constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph) {
     }
     while (o.count < N) {
         std::size_t next = N;
+        for (std::size_t i = 0; i < N && next == N; ++i) {
+            if (first[i] && !o.placed[i] && waitingFor[i] == 0) next = i;
+        }
         for (std::size_t i = 0; i < N && next == N; ++i) {
             if (!o.placed[i] && waitingFor[i] == 0) next = i;
         }
@@ -1140,48 +1279,33 @@ constexpr std::array<bool, N> componentsOnCycles(const Graph<N>& graph, const st
 // Asked for each I something refers to, since C++20 can't list a class's bases. Traits only:
 // evaluated for every component and referred type. The mistakes come last (`>= notDerived`).
 enum class Provision : unsigned char { none, declared, notDerived, inaccessible };
-// Marker is keel::Provides or keel::Alternative.
-template <template <class> class Marker, class C, class I>
-constexpr Provision provisionVia() {
+template <class C, class I>
+constexpr Provision provisionOf() {
     if constexpr (!couldBeComponent<I>) {
         return Provision::none;
-    } else if constexpr (std::is_convertible_v<C*, Marker<I>*>) {
+    } else if constexpr (std::is_convertible_v<C*, Provides<I>*>) {
         return std::is_convertible_v<C*, I*> ? Provision::declared : Provision::notDerived;
     } else {
-        return hiddenBase<Marker<I>, C> ? Provision::inaccessible : Provision::none;
+        return hiddenBase<Provides<I>, C> ? Provision::inaccessible : Provision::none;
     }
 }
 template <class C, class I>
-inline constexpr Provision provision = provisionVia<Provides, C, I>();
-template <class C, class I>
-inline constexpr Provision alternativeProvision = provisionVia<Alternative, C, I>();
+inline constexpr Provision provision = provisionOf<C, I>();
 
 template <class C, class I>
 inline constexpr bool providesBase = provision<C, I> == Provision::declared || provision<C, I> == Provision::notDerived;
-template <class C, class I>
-inline constexpr bool alternativeBase =
-    alternativeProvision<C, I> == Provision::declared || alternativeProvision<C, I> == Provision::notDerived;
 
-// Reported per mistaken provider, the first that applies.
+// Reported per mistaken provider.
 template <class C, class I>
-inline constexpr bool brokenProvider = provision<C, I> >= Provision::notDerived ||
-                                       alternativeProvision<C, I> >= Provision::notDerived ||
-                                       (providesBase<C, I> && alternativeBase<C, I>);
+inline constexpr bool brokenProvider = provision<C, I> >= Provision::notDerived;
 template <class C, class I>
-using ProviderFailure = std::conditional_t<
-    provision<C, I> == Provision::inaccessible, InaccessibleBase<C, Provides<I>>,
-    std::conditional_t<alternativeProvision<C, I> == Provision::inaccessible, InaccessibleBase<C, Alternative<I>>,
-                       std::conditional_t<providesBase<C, I> && alternativeBase<C, I>, ProvidesAndAlternative<C, I>,
-                                          NotDerivedFromInterface<C, I>>>>;
+using ProviderFailure = std::conditional_t<provision<C, I> == Provision::inaccessible, InaccessibleBase<C, Provides<I>>,
+                                           NotDerivedFromInterface<C, I>>;
 
+// Provides<T> listed by mistake, or a C that can't be used as a T, count too, so that
+// InvalidDependency or NotDerivedFromInterface is the one error.
 template <class T, class C>
-inline constexpr bool isAlternative = alternativeBase<C, T> || contains<T, ListedAlternativesOf<C>>;
-
-// Provides<T>/Alternative<T> listed by mistake, or a C that can't be used as a T, count too,
-// so that InvalidDependency or NotDerivedFromInterface is the one error.
-template <class T, class C>
-inline constexpr bool isProvider =
-    std::is_same_v<T, C> || providesBase<C, T> || alternativeBase<C, T> || contains<T, ListedOf<C>>;
+inline constexpr bool isProvider = std::is_same_v<T, C> || providesBase<C, T> || contains<T, ListedOf<C>>;
 
 template <class T, class Entry>
 inline constexpr bool isDependencyOn = validEntry<Entry> && std::is_same_v<typename Split<Entry>::target, T>;
@@ -1200,22 +1324,33 @@ struct ProviderFailuresOf<TypeList<Failures...>> {
     using type = ProviderFailures<Failures...>;
 };
 
-// What a lookup of one T resolves to; each place that looks T up reports its own diagnostic.
+template <class List, std::size_t I>
+struct AtOrVoidImpl {
+    using type = void;
+};
+template <class T, class... Ts, std::size_t I>
+struct AtOrVoidImpl<TypeList<T, Ts...>, I> : AtOrVoidImpl<TypeList<Ts...>, I - 1> {};
+template <class T, class... Ts>
+struct AtOrVoidImpl<TypeList<T, Ts...>, 0> {
+    using type = T;
+};
+template <class List, std::size_t I>
+using AtOrVoid = typename AtOrVoidImpl<List, I>::type;
+
+// What a lookup of one T resolves to, where the one looking is; each place reports its own diagnostic.
 enum class Resolution : unsigned char {
-    single,       // one provider, not a keel::Conditional
-    chosen,       // keel::Alternative<T>s only, chosen at runtime
-    conditional,  // one provider, a keel::Conditional
+    single,     // exactly one provider whenever the one looking is there
+    partial,    // at most one, but only in some options of choices
     none,
-    mixed,        // keel::Provides<T> and keel::Alternative<T> providers
-    ambiguous,    // several providers, not alternatives
-    broken        // a provider that can't be used as a T
+    ambiguous,  // possibly several at once
+    broken      // a provider that can't be used as a T
 };
 
-template <class List>
+template <class List, class Places>
 struct Composition;
 
-template <class... Cs>
-struct Composition<TypeList<Cs...>> {
+template <class... Cs, class PlacesT>
+struct Composition<TypeList<Cs...>, PlacesT> {
     static constexpr std::size_t size = sizeof...(Cs);
     using Row = std::array<bool, size>;
 
@@ -1239,34 +1374,100 @@ struct Composition<TypeList<Cs...>> {
     template <class T>
     using Providers = typename KeepIf<TypeList<Cs...>, providers<T>, Indices>::type;
 
-    // Several providers are fine for one T if each is a keel::Alternative<T>.
-    template <class T>
-    static constexpr Row alternatives{isAlternative<T, Cs>...};
-    template <class T>
-    static constexpr std::size_t alternativeCount = count(alternatives<T>);
-    template <class T>
-    static constexpr bool chosenAtRuntime = providerCount<T> > 0 && alternativeCount<T> == providerCount<T>;
-    // Reported once per T as MixedProviders, not once per place that needs one T.
-    template <class T>
-    static constexpr bool mixedProviders = alternativeCount<T> > 0 && alternativeCount<T> < providerCount<T>;
-    template <class T>
-    static constexpr Row plainProviders{(isProvider<T, Cs> && !isAlternative<T, Cs>)...};
-    template <class T>
-    using Mixed = MixedProviders<T, typename KeepIf<TypeList<Cs...>, plainProviders<T>, Indices>::type,
-                                 typename KeepIf<TypeList<Cs...>, alternatives<T>, Indices>::type>;
+    // Where each component is (layout.hpp): keel::Boot<...>, always (boot or main list), or the
+    // options of each choice that contain it (bit o of masks[i][k]).
+    using Places = PlacesT;
+    static constexpr std::size_t choiceCount = Places::choiceCount;
+    static constexpr Row boot{Places::template boot<Cs>...};
+    static constexpr Row always{Places::template always<Cs>...};
+    static constexpr std::array<typename Places::Masks, size> masks{Places::template masks<Cs>...};
 
-    static constexpr Row conditionals{isConditional<Cs>...};
+    // How many providers exist in a run: at least one for sure, and at most `most`. Choice k is
+    // fixed to option o when the one looking is in that option; k == choiceCount fixes none.
+    struct Bounds {
+        bool sure;
+        std::size_t most;
+    };
+    static constexpr Bounds boundsIn(const Row& p, std::size_t fixedChoice, std::size_t fixedOption) {
+        std::size_t certain = 0;
+        std::size_t optional = 0;
+        for (std::size_t i = 0; i < size; ++i) {
+            if (p[i]) ++(always[i] ? certain : optional);
+        }
+        bool sure = certain > 0;
+        std::size_t most = 0;  // a provider in several choices counts in each: capped below
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            std::size_t best = 0;
+            bool covered = true;
+            for (std::size_t o = 0; o < Places::optionCounts[k]; ++o) {
+                if (k == fixedChoice && o != fixedOption) continue;
+                std::size_t n = 0;
+                for (std::size_t i = 0; i < size; ++i) {
+                    if (p[i] && !always[i] && ((masks[i][k] >> o) & 1) != 0) ++n;
+                }
+                best = n > best ? n : best;
+                covered = covered && n > 0;
+            }
+            most += best;
+            sure = sure || covered;
+        }
+        return {sure, certain + (most < optional ? most : optional)};
+    }
+    // In every run the user (index; size for the composition root) is part of.
+    static constexpr Bounds boundsFor(const Row& p, std::size_t user) {
+        if (user == size || always[user]) return boundsIn(p, choiceCount, 0);
+        Bounds out{true, 0};
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            for (std::size_t o = 0; o < Places::optionCounts[k]; ++o) {
+                if (((masks[user][k] >> o) & 1) == 0) continue;
+                const Bounds b = boundsIn(p, k, o);
+                out.sure = out.sure && b.sure;
+                out.most = b.most > out.most ? b.most : out.most;
+            }
+        }
+        return out;
+    }
+
     template <class T>
-    static constexpr Resolution resolutionOf() {
+    static constexpr Resolution resolutionFor(std::size_t user) {
         if (brokenCount<T> > 0) return Resolution::broken;
         if (providerCount<T> == 0) return Resolution::none;
-        if (chosenAtRuntime<T>) return Resolution::chosen;
-        if (mixedProviders<T>) return Resolution::mixed;
-        if (providerCount<T> > 1) return Resolution::ambiguous;
-        return conditionals[first(providers<T>)] ? Resolution::conditional : Resolution::single;
+        const Bounds b = boundsFor(providers<T>, user);
+        if (b.most > 1) return Resolution::ambiguous;
+        return b.sure ? Resolution::single : Resolution::partial;
     }
+    // user: the index of the component looking, or size for the composition root.
+    template <class T, std::size_t user = size>
+    static constexpr Resolution resolution = resolutionFor<T>(user);
+
+    // Some provider of T is in an option: which one exists is known after the choices.
     template <class T>
-    static constexpr Resolution resolution = resolutionOf<T>();
+    static constexpr bool chosen = [] {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (providers<T>[i] && !always[i]) return true;
+        }
+        return false;
+    }();
+    // The first choice an option of which holds a provider of T (void if none): named in diagnostics.
+    template <class T>
+    static constexpr std::size_t choiceIndexOf = [] {
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            for (std::size_t i = 0; i < size; ++i) {
+                if (providers<T>[i] && !always[i] && masks[i][k] != 0) return k;
+            }
+        }
+        return choiceCount;
+    }();
+    template <class T>
+    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T>>;
+    // A boot component may only use boot components.
+    template <class T>
+    static constexpr bool outsideBoot = [] {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (providers<T>[i] && !boot[i]) return true;
+        }
+        return false;
+    }();
 
     // What a lookup of T finds, in init order.
     template <class T>
@@ -1308,9 +1509,6 @@ struct Composition<TypeList<Cs...>> {
     template <class T>
     using RootBroken = std::conditional_t<(brokenCount<T> == 0 || dependentCount<T> > 0), Passed, Broken<T>>;
 
-    template <class T>
-    static constexpr Row unconditionalProviders{(isProvider<T, Cs> && !isConditional<Cs>)...};
-
     // For a dependency of C on T: the likely forgotten keel::Provides<T>.
     template <class C, class T>
     static constexpr Row derived{(!std::is_same_v<C, Cs> && !isProvider<T, Cs> && implements<Cs, T>())...};
@@ -1330,22 +1528,22 @@ struct Composition<TypeList<Cs...>> {
             } else {
                 return Outcome<Passed>{};  // one error per type the list is wrong about
             }
-        } else if constexpr (resolution<T> == Resolution::broken) {
+        } else if constexpr (resolution<T, index<C>> == Resolution::broken) {
             if constexpr (reportsBroken<C, T>) {
                 return Outcome<Broken<T>>{};
             } else {
                 return Outcome<Passed>{};
             }
-        } else if constexpr (resolution<T> == Resolution::none || collection) {
+        } else if constexpr (boot[index<C>] && outsideBoot<T> && !isProvider<T, C>) {
+            return Outcome<BootDependsOnMain<C, T>>{};
+        } else if constexpr (resolution<T, index<C>> == Resolution::none || collection) {
             return checkAbsent<C, T, use>();
         } else if constexpr (isProvider<T, C>) {
             return Outcome<Passed>{};  // C depends on itself: the cycle is the one error
-        } else if constexpr (resolution<T> == Resolution::mixed) {
-            return Outcome<Mixed<T>>{};
-        } else if constexpr (resolution<T> == Resolution::ambiguous) {
+        } else if constexpr (resolution<T, index<C>> == Resolution::ambiguous) {
             return Outcome<AmbiguousDependency<C, T, Providers<T>>>{};
-        } else if constexpr (resolution<T> == Resolution::conditional && use == Use::required) {
-            return Outcome<RequiredConditional<C, T, FirstOr<Providers<T>, void>>>{};
+        } else if constexpr (resolution<T, index<C>> == Resolution::partial && use == Use::required) {
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
         } else {
             return Outcome<Passed>{};
         }
@@ -1360,8 +1558,8 @@ struct Composition<TypeList<Cs...>> {
             return Outcome<MissingDependency<C, T>>{};
         } else if constexpr (use == Use::all && providerCount<T> == 0) {
             return Outcome<MissingProvider<C, T>>{};
-        } else if constexpr (use == Use::all && count(unconditionalProviders<T>) == 0 && !isProvider<T, C>) {
-            return Outcome<OnlyConditionalProviders<C, T, Providers<T>>>{};
+        } else if constexpr (use == Use::all && !isProvider<T, C> && !boundsFor(providers<T>, index<C>).sure) {
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
         } else {
             return Outcome<Passed>{};  // absent and optional or ordering only, or a collection
         }
@@ -1370,8 +1568,8 @@ struct Composition<TypeList<Cs...>> {
     using Check = typename decltype(check<std::type_identity<C>, Entry>())::type;
 
     // A collection: every provider, C included (a cycle). An entry on one T: C itself if it
-    // provides T (a cycle, whatever the others), else none for several non-alternative
-    // providers, so it is reported as ambiguous, not as a cycle too.
+    // provides T (a cycle, whatever the others), else none if several may exist at once, so
+    // it is reported as ambiguous, not as a cycle too.
     template <class C, class Entry>
     static constexpr Row edgesOf() {
         using T = typename Split<Entry>::target;
@@ -1383,7 +1581,7 @@ struct Composition<TypeList<Cs...>> {
             row = providers<T>;
         } else if constexpr (isProvider<T, C>) {
             row[index<C>] = true;
-        } else if constexpr (providerCount<T> <= 1 || chosenAtRuntime<T>) {
+        } else if constexpr (boundsFor(providers<T>, index<C>).most <= 1) {
             row = providers<T>;
         }
         return row;
@@ -1402,7 +1600,7 @@ struct Composition<TypeList<Cs...>> {
     static constexpr Row row = rowOf<C>(EntriesOf<C>{});
 
     static constexpr Graph<size> graph{row<Cs>...};
-    static constexpr TopologicalOrder<size> order = topologicalOrder(graph);
+    static constexpr TopologicalOrder<size> order = topologicalOrder(graph, boot);  // keel::Boot<...> first
     static constexpr bool acyclic = order.count == size;
     static constexpr Row onCycle = acyclic ? Row{} : componentsOnCycles(graph, order.placed);
 
@@ -1436,8 +1634,6 @@ struct ListInfo {
             return Outcome<Passed>{};
         } else if constexpr (!derivesFromComponent<C>) {
             return Outcome<NotAComponent<C>>{};
-        } else if constexpr (hiddenBase<Conditional, C>) {
-            return Outcome<InaccessibleBase<C, Conditional>>{};
         } else if constexpr (hiddenBase<AsyncInit, C>) {
             return Outcome<InaccessibleBase<C, AsyncInit>>{};
         } else if constexpr (hiddenBase<AsyncStart, C>) {
@@ -1452,6 +1648,17 @@ struct ListInfo {
     using Check = typename decltype(check<C, I>())::type;
 };
 
+template <class List>
+struct UniverseInfo;
+template <class... Cs>
+struct UniverseInfo<TypeList<Cs...>> {
+    using type = ListInfo<Cs...>;
+};
+template <class List>
+inline constexpr std::size_t listSize = 0;
+template <class... Ts>
+inline constexpr std::size_t listSize<TypeList<Ts...>> = sizeof...(Ts);
+
 // The outcomes, each Passed or a failure, in the order they are reported.
 template <class List, class Indices>
 struct ListOutcomes;
@@ -1460,12 +1667,6 @@ struct ListOutcomes<ListInfo<Cs...>, std::index_sequence<Is...>> {
     using type = TypeList<typename ListInfo<Cs...>::template Check<Cs, Is>...>;
 };
 
-// Checked per component, whatever refers to its interfaces.
-template <class C>
-using ConditionalCheck =
-    std::conditional_t<std::is_base_of_v<AlternativeMarker, C> && !isConditional<C>, AlternativeNotConditional<C>,
-                       Passed>;
-
 // A list with a duplicate is not checked further: the duplicate is the one error.
 template <bool uniqueEntries, class Info, class C, class Entries = EntriesOf<C>>
 struct ComponentOutcomes {
@@ -1473,7 +1674,7 @@ struct ComponentOutcomes {
 };
 template <class Info, class C, class... Entries>
 struct ComponentOutcomes<true, Info, C, TypeList<Entries...>> {
-    using type = TypeList<ConditionalCheck<C>, typename Info::template Check<C, Entries>...>;
+    using type = TypeList<typename Info::template Check<C, Entries>...>;
 };
 template <class Info, class List>
 struct ComponentsOutcomes;
@@ -1482,23 +1683,145 @@ struct ComponentsOutcomes<Info, TypeList<Cs...>> {
     using type = Concat<TypeList<>, typename ComponentOutcomes<uniqueEntriesOf<Cs>, Info, Cs>::type...>;
 };
 
+// choose()'s signature: `static Pick choose(T&...)`, each T a reference.
+template <class F, class Pick>
+struct ChooseSignature {
+    static constexpr bool valid = false;
+    using Reads = TypeList<>;
+};
+template <class R, class... Ps, class Pick>
+struct ChooseSignature<R (*)(Ps...), Pick> {
+    static constexpr bool valid = std::is_same_v<R, Pick> && (std::is_lvalue_reference_v<Ps> && ...);
+    using Reads = TypeList<std::remove_cvref_t<Ps>...>;
+};
+template <class R, class... Ps, class Pick>
+struct ChooseSignature<R (*)(Ps...) noexcept, Pick> : ChooseSignature<R (*)(Ps...), Pick> {};
+template <class Ch>
+constexpr auto chooseOf() {
+    if constexpr (requires { &Ch::choose; }) {
+        return ChooseSignature<decltype(&Ch::choose), typename Ch::Pick>{};
+    } else {
+        return ChooseSignature<void, void>{};
+    }
+}
+template <class Ch>
+using ChooseOf = decltype(chooseOf<Ch>());
+
+// T is in keel::Boot<...>, or provided by exactly one component there.
+template <class Info, class T>
+inline constexpr bool readableAtBoot = Info::template resolution<T> == Resolution::single && !Info::template chosen<T> &&
+                                       !Info::template outsideBoot<T>;
+
+template <class Info, class Ch, class Reads = typename ChooseOf<Ch>::Reads>
+struct ChooseOutcomes;
+template <class Info, class Ch, class... Ts>
+struct ChooseOutcomes<Info, Ch, TypeList<Ts...>> {
+    using type = std::conditional_t<
+        !ChooseOf<Ch>::valid, TypeList<BadChoose<Ch>>,
+        TypeList<std::conditional_t<readableAtBoot<Info, Ts>, Passed, ChooseReadsOutsideBoot<Ch, Ts>>...>>;
+};
+
+// Each option once, and none a choice or a keel::Boot<...>; option members not listed elsewhere.
+template <class Ch, class Listed, class Options = OptionsOf<Ch>>
+struct OptionOutcomes;
+template <class Ch, class Listed, class... Os>
+struct OptionOutcomes<Ch, Listed, TypeList<Os...>> {
+    template <class O>
+    static constexpr std::size_t times = (0 + ... + (std::is_same_v<O, Os> ? 1 : 0));
+    template <class O>
+    static constexpr bool invalid = isChoice<O> || isBootEntry<O> || times<O> > 1;
+    template <class Members>
+    struct ListedMembers;
+    template <class... Ms>
+    struct ListedMembers<TypeList<Ms...>> {
+        using type = TypeList<std::conditional_t<contains<Ms, Listed>, ListedAndOption<Ch, Ms>, Passed>...>;
+    };
+    using type = Concat<TypeList<std::conditional_t<invalid<Os>, InvalidOption<Ch, Os>, Passed>...>,
+                        typename ListedMembers<AllMembersOf<Ch>>::type>;
+};
+
+// The boot components that some choose() reads, directly or through their dependencies.
+template <class Info, class Choices>
+struct BootReach;
+template <class Info, class... Chs>
+struct BootReach<Info, TypeList<Chs...>> {
+    template <class Reads>
+    struct Seeds;
+    template <class... Ts>
+    struct Seeds<TypeList<Ts...>> {
+        static constexpr typename Info::Row row = [] {
+            typename Info::Row out{};
+            (Info::addTo(out, Info::template providers<Ts>), ...);
+            return out;
+        }();
+    };
+    static constexpr typename Info::Row reached = [] {
+        typename Info::Row out{};
+        (Info::addTo(out, Seeds<typename ChooseOf<Chs>::Reads>::row), ...);
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (std::size_t i = 0; i < Info::size; ++i) {
+                if (!out[i]) continue;
+                for (std::size_t j = 0; j < Info::size; ++j) {
+                    if (Info::graph[i][j] && !out[j]) out[j] = grew = true;
+                }
+            }
+        }
+        return out;
+    }();
+};
+template <class Info, class Choices, class Boot>
+struct BootOutcomes;
+template <class Info, class Choices, class... Bs>
+struct BootOutcomes<Info, Choices, TypeList<Bs...>> {
+    using type = TypeList<std::conditional_t<BootReach<Info, Choices>::reached[Info::template index<Bs>], Passed,
+                                             BootNotNeeded<Bs>>...>;
+};
+
+template <class L, class Choices = typename L::Choices>
+struct ListingOutcomes;
+template <class L, class... Chs>
+struct ListingOutcomes<L, TypeList<Chs...>> {
+    using type = Concat<TypeList<std::conditional_t<(listSize<typename L::BootEntries> > 1), BootListedTwice<>, Passed>>,
+                        typename OptionOutcomes<Chs, typename L::Listed>::type...>;
+};
+template <class Info, class Choices>
+struct AllChooseOutcomes;
+template <class Info, class... Chs>
+struct AllChooseOutcomes<Info, TypeList<Chs...>> {
+    using type = Concat<TypeList<>, typename ChooseOutcomes<Info, Chs>::type...>;
+};
+
 // The graph analysis runs only on a list of distinct, concrete components, so a list that
 // isn't one reports that and nothing else (naming the components' checks reads their lists).
+// The list is keel::Boot<...>'s components, the main list's, then each choice's options'.
+// BootNotNeeded comes last, and only if nothing else failed: it would follow from most mistakes.
 template <class Expansion>
 struct Analysis;
-template <class... Cs, class... Repeated>
-struct Analysis<Expanded<TypeList<Cs...>, TypeList<Repeated...>>> {
-    using List = ListInfo<Cs...>;
-    using OfList = typename ListOutcomes<List, std::index_sequence_for<Cs...>>::type;
+template <class... Entries, class... Repeated>
+struct Analysis<Expanded<TypeList<Entries...>, TypeList<Repeated...>>> {
+    using L = Layout<TypeList<Entries...>>;
+    using Universe = typename L::Universe;
+    using List = typename UniverseInfo<Universe>::type;
+    using OfList = Concat<typename ListOutcomes<List, std::make_index_sequence<List::size>>::type,
+                          typename ListingOutcomes<L>::type>;
     static constexpr bool wellFormed = allPassed<OfList>;
-    using Components = std::conditional_t<wellFormed, TypeList<Cs...>, TypeList<>>;
-    using Info = Composition<Components>;
+    using Components = std::conditional_t<wellFormed, Universe, TypeList<>>;
+    using Info = Composition<Components, typename L::Places>;
 
+    using Checked = Concat<TypeList<DuplicateBundle<Repeated>...>, OfList,
+                           typename ComponentsOutcomes<Info, Components>::type,
+                           TypeList<std::conditional_t<(List::size > 0), Passed, EmptyComposition<>>,
+                                    std::conditional_t<Info::acyclic, Passed, DependencyCycle<typename Info::Cycle>>>>;
+    // Instantiated only when they apply: std::conditional_t picks a type, ::type is read after.
+    using Chosen = typename std::conditional_t<wellFormed && Info::acyclic,
+                                               AllChooseOutcomes<Info, typename L::Choices>,
+                                               std::type_identity<TypeList<>>>::type;
     // compose<...> reports them (Report), keel::isValid<...> returns ok.
-    using Outcomes = Concat<TypeList<DuplicateBundle<Repeated>...>, OfList,
-                            typename ComponentsOutcomes<Info, Components>::type,
-                            TypeList<std::conditional_t<(sizeof...(Cs) > 0), Passed, EmptyComposition<>>,
-                                     std::conditional_t<Info::acyclic, Passed, DependencyCycle<typename Info::Cycle>>>>;
+    using Outcomes = Concat<Checked, Chosen,
+                            typename std::conditional_t<allPassed<Checked> && allPassed<Chosen>,
+                                                        BootOutcomes<Info, typename L::Choices, typename L::BootList>,
+                                                        std::type_identity<TypeList<>>>::type>;
     static constexpr bool ok = allPassed<Outcomes>;
 };
 
@@ -1508,23 +1831,36 @@ public:
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
+    // position: the component's place in the App's init order (of every component that may exist).
     template <class C>
-    void add(C& component) {
+    void add(C& component, std::size_t position) {
         ComponentBase& base = component;
         base.registry_ = this;
         base.needs_ = Needs<C>::table;
         base.name_ = typeName<C>();
-        if constexpr (isConditional<C>) base.conditional_ = &component;
         base.asyncInit_ = hasAsyncInit<C>;
         base.asyncStart_ = hasAsyncStart<C>;
         components_.push_back(&base);
+        positions_.push_back(position);
+    }
+    // The most components the App can have; reserved up front.
+    void reserve(std::size_t count) {
+        components_.reserve(count);
+        positions_.reserve(count);
+        capacity_ = count;
+    }
+
+    // Called by init() once the components added so far are initialized: builds and adds the rest.
+    void setLateStage(void (*build)(void*), void* context) noexcept {
+        lateStage_ = build;
+        lateContext_ = context;
     }
 
     // Only types some entry refers to get bindings; App::getComponent<T>() builds its own.
     void bind(TypeId id, Binding binding) { bindings_[id].push_back(binding); }
 
-    // Set only when some component is async. ordered(k, m): the k-th component in init order
-    // waits for the m-th (m < k).
+    // Set only when some component is async. ordered(k, m): the component at position k waits
+    // for the one at position m (m < k), positions as given to add().
     void setOrdering(bool (*ordered)(std::size_t, std::size_t)) noexcept { ordered_ = ordered; }
     void disableAsync() {
         if (state_ != State::building) throw Error("keel: disableAsyncForDebugging() must be called before init()");
@@ -1538,8 +1874,8 @@ public:
 
     bool initCalled() const noexcept { return state_ != State::building; }
 
-    // Several bindings exist only for keel::Alternative<>s. user is empty for the composition root,
-    // which, unlike a component, can meet a required dependency on a disabled keel::Conditional.
+    // user is empty for the composition root. Only built components are bound, so a choice's
+    // options that weren't picked aren't found.
     const Binding* resolve(TypeId id, std::string_view dependency, std::string_view user, bool required) const {
         return resolve(findAll(id), dependency, user, required);
     }
@@ -1554,10 +1890,6 @@ public:
 
     std::span<const Timing> timings() const noexcept { return timings_; }
 
-    bool disabled(std::size_t position) const noexcept {
-        return components_[position]->state_ == ComponentBase::State::disabled;
-    }
-
 private:
     // stopped vs initialized: same component states, but a stopped app can't be started again.
     // initializing and starting: while init() or start() runs (a lookup may come from a hook).
@@ -1566,16 +1898,19 @@ private:
     class Schedule;
 
     [[noreturn]] void resolveFailed(std::span<const Binding> bindings, std::string_view dependency,
-                                    std::string_view user, bool alternatives, bool undecided,
-                                    std::size_t enabledCount) const;
+                                    std::string_view user) const;
 
-    // Throws after every thread has finished; the caller rolls back.
-    void runPhase(Phase phase);
+    // From the component at index begin on. Throws after every thread has finished; the caller rolls back.
+    void runPhase(Phase phase, std::size_t begin);
     void runOne(Phase phase, std::size_t i);
     bool runsAsync(Phase phase, std::size_t i) const noexcept;
+    bool ordered(std::size_t k, std::size_t m) const noexcept { return ordered_(positions_[k], positions_[m]); }
 
     bool (*ordered_)(std::size_t, std::size_t) = nullptr;  // null: no component is async
     bool async_ = true;      // App::disableAsyncForDebugging()
+    void (*lateStage_)(void*) = nullptr;  // null: every component is added before init()
+    void* lateContext_ = nullptr;
+    std::size_t capacity_ = 0;
 
     void stopAll() noexcept;
     void deinitAll() noexcept;
@@ -1608,6 +1943,7 @@ private:
 
     // Built by the App's constructor, then only read (also by several threads at once).
     std::vector<ComponentBase*> components_;  // in init order
+    std::vector<std::size_t> positions_;      // of each, in the App's init order
     std::unordered_map<TypeId, std::vector<Binding>> bindings_;  // each in init order
 
     std::mutex timingsMutex_;
@@ -1630,10 +1966,6 @@ inline void ComponentBase::checkCanUse(std::string_view accessor, std::string_vi
     if (state_ == State::deinitialized) {
         throw Error(concat({"keel: ", name_, " used ", dependency, " after its deinit()"}));
     }
-    if (state_ == State::disabled) {
-        throw Error(concat({"keel: ", name_, " used ", dependency, ", but ", name_,
-                            " is disabled (its enabled() returned false)"}));
-    }
 }
 
 inline void* ComponentBase::lookup(TypeId id, std::string_view dependency, bool required) const {
@@ -1647,12 +1979,7 @@ inline const std::vector<Binding>& ComponentBase::lookupAll(TypeId id, std::stri
     return registry_->findAll(id);
 }
 
-inline void* ComponentBase::useIfEnabled(const Binding& b, std::string_view dependency) const {
-    if (b.owner->state_ == State::disabled) return nullptr;
-    return use(b, dependency);
-}
-
-// The dependencies are initialized or disabled by now, async too (see Registry::Schedule).
+// The dependencies are initialized by now, async too (see Registry::Schedule).
 inline void ComponentBase::checkDependencies() const {
     for (const Need& need : needs_) lookup(need.id, need.name(), need.use == Use::required);
 }
@@ -1668,54 +1995,21 @@ inline void* ComponentBase::use(const Binding& b, std::string_view dependency) c
 
 inline const Binding* Registry::resolve(std::span<const Binding> bindings, std::string_view dependency,
                                         std::string_view user, bool required) const {
-    bool alternatives = !bindings.empty();  // every binding is an alternative
-    bool undecided = false;                 // a binding whose enabled() wasn't asked yet
-    const Binding* enabled = nullptr;       // the last one
-    std::size_t enabledCount = 0;
-    for (const Binding& b : bindings) {
-        const ComponentBase::State state = b.owner->state_;
-        alternatives = alternatives && b.alternative;
-        undecided = undecided || state == ComponentBase::State::created;
-        if (state == ComponentBase::State::disabled) continue;
-        enabled = &b;
-        ++enabledCount;
-    }
-    const bool chosen = !(alternatives && (state_ == State::building || undecided));
-    if (chosen && enabledCount <= 1 && (enabled != nullptr || !required)) return enabled;
-    resolveFailed(bindings, dependency, user, alternatives, undecided, enabledCount);
+    if (bindings.size() == 1) return &bindings.front();
+    if (bindings.empty() && !required) return nullptr;
+    resolveFailed(bindings, dependency, user);
 }
 
-// Builds the names only here, so that a lookup that succeeds doesn't allocate.
+// Checked at compile time; reached only by the composition root, which may look up a
+// component of a choice's option that wasn't picked.
 inline void Registry::resolveFailed(std::span<const Binding> bindings, std::string_view dependency,
-                                    std::string_view user, bool alternatives, bool undecided,
-                                    std::size_t enabledCount) const {
-    const auto names = [&](bool enabledOnly) {
-        std::string out;
-        for (const Binding& b : bindings) {
-            if (enabledOnly && b.owner->state_ == ComponentBase::State::disabled) continue;
-            out += concat({out.empty() ? "" : ", ", b.owner->name_});
-        }
-        return out;
-    };
+                                    std::string_view user) const {
     const std::string who = user.empty() ? concat({"keel: getComponent<", dependency, ">()"})
                                          : concat({"keel: ", user, " uses ", dependency});
-    if (alternatives && state_ == State::building) {
-        throw Error(concat({who, ": init() chooses among its alternatives (", names(false), "); call it after init()"}));
-    }
-    if (alternatives && undecided && state_ == State::initializing) {
-        throw Error(concat({who, ": init() hasn't chosen among its alternatives yet (", names(false), ")"}));
-    }
-    if (alternatives && undecided) {
-        throw Error(concat({who, ": init() failed before choosing among its alternatives (", names(false), ")"}));
-    }
-    if (enabledCount > 1) {
-        throw Error(concat({who, ": several of its alternatives are enabled (only one may be): ", names(true)}));
-    }
     if (bindings.empty()) throw Error(concat({who, ", which is not part of the application"}));
-    if (alternatives) throw Error(concat({who, ": none of its alternatives (", names(false), ") is enabled"}));
-    const std::string_view provider = bindings.front().owner->name_;
-    throw Error(concat({who, ": ", provider == dependency ? "" : "its provider ", provider,
-                        " is disabled (its enabled() returned false)"}));
+    std::string names;
+    for (const Binding& b : bindings) names += concat({names.empty() ? "" : ", ", b.owner->name_});
+    throw Error(concat({who, ": several providers are built: ", names}));
 }
 
 template <class C, class... Args>
@@ -1770,6 +2064,10 @@ struct Storage<TypeList<Sorted...>> : Slot<Sorted>... {
         return static_cast<Slot<T>&>(*this);
     }
     template <class T>
+    const Slot<T>& slot() const noexcept {
+        return static_cast<const Slot<T>&>(*this);
+    }
+    template <class T>
     T& get() noexcept {
         return slot<T>().get();
     }
@@ -1814,20 +2112,22 @@ inline void Registry::deinitAll() noexcept {
 // so a dependency's hook happens-before its dependents'. No deadlock: the graph is acyclic.
 class Registry::Schedule {
 public:
-    Schedule(Registry& registry, Phase phase)
+    // The components from index begin on; those before it are done already.
+    Schedule(Registry& registry, Phase phase, std::size_t begin)
         : registry_(registry),
           phase_(phase),
-          size_(registry.components_.size()),
+          begin_(begin),
+          size_(registry.components_.size() - begin),
           async_(size_, 0),
           feedsAsync_(size_, 0),
           dependencies_(size_),
           status_(size_, Status::pending) {
         std::size_t asyncCount = 0;
         for (std::size_t i = 0; i < size_; ++i) {
-            async_[i] = registry_.runsAsync(phase_, i) ? 1 : 0;
+            async_[i] = registry_.runsAsync(phase_, begin_ + i) ? 1 : 0;
             asyncCount += async_[i];
             for (std::size_t j = 0; j < i; ++j) {
-                if (registry_.ordered_(i, j)) dependencies_[i].push_back(j);
+                if (registry_.ordered(begin_ + i, begin_ + j)) dependencies_[i].push_back(j);
             }
         }
         for (std::size_t i = size_; i-- > 0;) {
@@ -1859,7 +2159,7 @@ public:
                 threads_.emplace_back([this, i] { runAsync(i); });
             } catch (...) {  // std::system_error: no thread was created
                 // Recorded like a call that threw, so that timings() shows the failure.
-                registry_.record(phase_, *registry_.components_[i], std::chrono::steady_clock::now(), true);
+                registry_.record(phase_, *registry_.components_[begin_ + i], std::chrono::steady_clock::now(), true);
                 finish(i, std::current_exception());
                 break;
             }
@@ -1904,7 +2204,7 @@ private:
     void execute(std::size_t i) {
         std::exception_ptr error;
         try {
-            registry_.runOne(phase_, i);
+            registry_.runOne(phase_, begin_ + i);
         } catch (...) {
             error = std::current_exception();
         }
@@ -1952,6 +2252,7 @@ private:
 
     Registry& registry_;
     const Phase phase_;
+    const std::size_t begin_;
     const std::size_t size_;
     std::vector<unsigned char> async_;       // constant after construction
     std::vector<unsigned char> feedsAsync_;  // constant after construction
@@ -1968,47 +2269,45 @@ private:
 
 inline bool Registry::runsAsync(Phase phase, std::size_t i) const noexcept {
     const ComponentBase& c = *components_[i];
-    if (phase == Phase::init) return c.asyncInit_;
-    return c.asyncStart_ && c.state_ != ComponentBase::State::disabled;  // a disabled one has nothing to run
+    return phase == Phase::init ? c.asyncInit_ : c.asyncStart_;
 }
 
 inline void Registry::runOne(Phase phase, std::size_t i) {
     ComponentBase& c = *components_[i];
     if (phase == Phase::init) {
-        // Asked first: a disabled component's dependencies aren't checked.
-        if (c.conditional_ != nullptr && !c.conditional_->enabled()) {
-            c.state_ = ComponentBase::State::disabled;
-            return;
-        }
         c.checkDependencies();
         timed(Phase::init, c, &ComponentBase::init);
         c.state_ = ComponentBase::State::initialized;
     } else {
-        if (c.state_ == ComponentBase::State::disabled) return;
         timed(Phase::start, c, &ComponentBase::start);
         c.state_ = ComponentBase::State::started;
     }
 }
 
-inline void Registry::runPhase(Phase phase) {
+inline void Registry::runPhase(Phase phase, std::size_t begin) {
     bool anyAsync = false;
     if (ordered_ != nullptr && async_) {
-        for (std::size_t i = 0; i < components_.size(); ++i) anyAsync = anyAsync || runsAsync(phase, i);
+        for (std::size_t i = begin; i < components_.size(); ++i) anyAsync = anyAsync || runsAsync(phase, i);
     }
     if (!anyAsync) {  // everything on the calling thread, in init order
-        for (std::size_t i = 0; i < components_.size(); ++i) runOne(phase, i);
+        for (std::size_t i = begin; i < components_.size(); ++i) runOne(phase, i);
         return;
     }
-    Schedule schedule(*this, phase);
+    Schedule schedule(*this, phase, begin);
     schedule.run();
 }
 
 inline void Registry::init() {
     if (state_ != State::building) throw Error("keel: init() can be called only once per App");
-    timings_.reserve(4 * components_.size());  // see timed()
+    timings_.reserve(4 * (capacity_ > components_.size() ? capacity_ : components_.size()));  // see timed()
     state_ = State::initializing;
     try {
-        runPhase(Phase::init);
+        runPhase(Phase::init, 0);
+        if (lateStage_ != nullptr) {  // keel::Boot<...> is up: the choices, then the rest
+            const std::size_t first = components_.size();
+            lateStage_(lateContext_);
+            runPhase(Phase::init, first);
+        }
     } catch (...) {
         state_ = State::failed;
         deinitAll();  // roll back what was initialized, then report the init() failure
@@ -2037,7 +2336,7 @@ inline void Registry::start() {
     }
     state_ = State::starting;
     try {
-        runPhase(Phase::start);
+        runPhase(Phase::start, 0);
     } catch (...) {
         state_ = State::failed;
         stopAll();  // roll back what was started, then everything initialized
@@ -2103,15 +2402,21 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>> {
     using Checks = Analysis<Expanded<TypeList<Cs...>, Repeated>>;
     static constexpr bool wellFormed = Checks::wellFormed;
     using Info = typename Checks::Info;
+    // With choices, keel::Boot<...> is built in the constructor, the rest in init(), after the choices.
+    static constexpr bool staged = Info::choiceCount > 0;
 
     static_assert(sizeof(Report<typename Checks::Outcomes>) > 0);
 
 public:
     template <class... Args>
     explicit AppImpl(Args&&... args) {
-        buildAll(typename Info::Sorted{}, args...);  // in dependency order; ~Storage undoes it on a throw
-        addAll(typename Info::Sorted{});
-        forEachReferred([&]<class T>() { bindProviders<T>(std::make_index_sequence<Info::template providerCount<T>>{}); });
+        registry_.reserve(Info::size);
+        // In dependency order; ~Storage undoes it on a throw.
+        buildStage<staged>(typename Info::Sorted{}, args...);
+        if constexpr (staged) {
+            late_ = std::make_unique<LateStageWith<Args...>>(std::forward<Args>(args)...);
+            registry_.setLateStage(&buildLate, this);
+        }
         if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
     }
 
@@ -2123,11 +2428,11 @@ public:
 
     ~AppImpl() { registry_.deinit(); }
 
-    /// Calls init() on every component in dependency order; rolls back and rethrows on failure.
+    /// Calls init() in dependency order: keel::Boot<...>, the choices, then the rest; rolls back on failure.
     void init() { registry_.init(); }
     /// Runs every component on the calling thread, in init order (to debug, e.g. a race); before init().
     void disableAsyncForDebugging() { registry_.disableAsync(); }
-    /// Calls start() on every enabled component in dependency order; rolls back on failure.
+    /// Calls start() on every built component in dependency order; rolls back on failure.
     void start() { registry_.start(); }
     /// Calls stop() on every started component, in reverse order.
     void stop() noexcept { registry_.stop(); }
@@ -2137,31 +2442,33 @@ public:
     /// A component, or the one provider of an interface, for the composition root.
     template <class T>
     T& getComponent() {
-        constexpr std::size_t providers = Info::template providerCount<T>;
         constexpr Resolution resolution = resolutionOf<T>();
-        // The root may look up a conditional component (to configure it).
+        // The root may look up a component of an option: it is there if the option was picked.
         using Diagnosis = std::conditional_t<
             resolution == Resolution::broken, typename Info::template RootBroken<T>,
-            std::conditional_t<
-                resolution == Resolution::none, NotInApp<T>,
-                std::conditional_t<resolution == Resolution::mixed, typename Info::template Mixed<T>,
-                                   std::conditional_t<resolution == Resolution::ambiguous,
-                                                      AmbiguousInterface<T, typename Info::template Providers<T>>,
-                                                      Passed>>>>;
+            std::conditional_t<resolution == Resolution::none, NotInApp<T>,
+                               std::conditional_t<resolution == Resolution::ambiguous,
+                                                  AmbiguousInterface<T, typename Info::template Providers<T>>,
+                                                  Passed>>>;
         static_assert(sizeof(Diagnosis) > 0);
         using Provider = FirstOr<typename Info::template Providers<T>, void>;
-        if constexpr ((providers == 1 || Info::template chosenAtRuntime<T>) &&
+        if constexpr ((resolution == Resolution::single || resolution == Resolution::partial) &&
                       implements<Provider, T>()) {  // else an error above
-            // Built here (T may have no bindings), on the stack so the lookup doesn't allocate.
-            // One provider resolves before init() too, even a keel::Conditional: the root may configure it.
-            const auto bindings = bindingsOf<T>(std::make_index_sequence<providers>{});
-            return *static_cast<T*>(registry_.resolve(bindings, typeName<T>(), {}, true)->object);
+            if (T* found = builtProvider<T>(std::make_index_sequence<Info::template providerCount<T>>{})) {
+                return *found;
+            }
+            if (staged && !picked_) {
+                throw Error(concat({"keel: getComponent<", typeName<T>(),
+                                    ">(): built by init(), after the choices; call it after init()"}));
+            }
+            throw Error(concat({"keel: getComponent<", typeName<T>(),
+                                ">(): not part of this run (it is in an option that wasn't picked)"}));
         } else {
             throw Error("keel: unreachable");
         }
     }
 
-    /// Component names in init order, known at compile time.
+    /// Component names in init order, known at compile time (every option included).
     static constexpr std::array<std::string_view, Info::size> initOrder() noexcept {
         return namesOf(typename Info::Sorted{});
     }
@@ -2233,12 +2540,10 @@ protected:
             }
         } else if constexpr (resolution == Resolution::none) {
             return RunTargetNotComposed<C, F>{};
-        } else if constexpr (resolution == Resolution::mixed) {
-            return RunTargetMistake<typename Info::template Mixed<C>>{};
         } else if constexpr (resolution == Resolution::ambiguous) {
             return RunTargetAmbiguous<C, typename Info::template Providers<C>>{};
-        } else if constexpr (resolution == Resolution::conditional) {
-            return RunTargetConditional<C, FirstOr<typename Info::template Providers<C>, void>>{};
+        } else if constexpr (resolution == Resolution::partial) {
+            return RunTargetNotInEveryRun<C, typename Info::template ChoiceOf<C>>{};
         } else if constexpr (!std::is_invocable_v<F, C&>) {
             return RunTargetNotCallable<F>{};
         } else {
@@ -2259,13 +2564,95 @@ private:
         }
     }
 
-    template <class... Sorted, class... Args>
-    void buildAll(TypeList<Sorted...>, Args&... args) {
-        (storage_.template slot<Sorted>().build(args...), ...);
+    // Builds, adds and binds keel::Boot<...> (bootOnly), or the rest: what's always there, and
+    // the members of the options picked.
+    template <bool bootOnly, class... Sorted, class... Args>
+    void buildStage(TypeList<Sorted...>, Args&... args) {
+        (buildOne<Sorted, bootOnly>(args...), ...);
+        forEachReferred([&]<class T>() {
+            bindProviders<T, bootOnly>(std::make_index_sequence<Info::template providerCount<T>>{});
+        });
     }
-    template <class... Sorted>
-    void addAll(TypeList<Sorted...>) {
-        (registry_.add(storage_.template get<Sorted>()), ...);
+    template <class C>
+    static constexpr std::size_t positionOf = [] {
+        std::size_t k = 0;
+        while (k < Info::size && Info::order.index[k] != Info::template index<C>) ++k;  // size: on a cycle
+        return k;
+    }();
+    template <class C, bool bootOnly>
+    static constexpr bool inStage = bootOnly ? Info::boot[Info::template index<C>]
+                                             : !staged || !Info::boot[Info::template index<C>];
+    template <class C, bool bootOnly, class... Args>
+    void buildOne(Args&... args) {
+        if constexpr (inStage<C, bootOnly>) {
+            if (!present(Info::template index<C>)) return;
+            Slot<C>& slot = storage_.template slot<C>();
+            slot.build(args...);
+            registry_.add(slot.get(), positionOf<C>);
+        }
+    }
+    // After the choices: in the main list or keel::Boot<...>, or in an option that was picked.
+    bool present(std::size_t i) const noexcept {
+        if (Info::always[i]) return true;
+        for (std::size_t k = 0; k < Info::choiceCount; ++k) {
+            if (((Info::masks[i][k] >> picks_[k]) & 1) != 0) return true;
+        }
+        return false;
+    }
+
+    // The arguments, kept for the components init() builds: lvalues by reference, rvalues by value.
+    struct LateStage {
+        virtual ~LateStage() = default;
+        virtual void build(AppImpl& app) = 0;
+    };
+    template <class... Args>
+    struct LateStageWith final : LateStage {
+        template <class... Forwarded>
+        explicit LateStageWith(Forwarded&&... forwarded) : args(std::forward<Forwarded>(forwarded)...) {}
+        void build(AppImpl& app) override {
+            std::apply([&app](auto&... a) { app.buildRest(a...); }, args);
+        }
+        std::tuple<Args...> args;
+    };
+    static void buildLate(void* self) {
+        AppImpl& app = *static_cast<AppImpl*>(self);
+        app.late_->build(app);
+    }
+    template <class... Args>
+    void buildRest(Args&... args) {
+        if constexpr (Checks::ok) pickEach(std::make_index_sequence<Info::choiceCount>{});
+        picked_ = true;
+        buildStage<false>(typename Info::Sorted{}, args...);
+    }
+    template <std::size_t... Ks>
+    void pickEach(std::index_sequence<Ks...>) {
+        ((picks_[Ks] = pickOf<AtOrVoid<typename Info::Places::Choices, Ks>>(
+              typename ChooseOf<AtOrVoid<typename Info::Places::Choices, Ks>>::Reads{})),
+         ...);
+    }
+    template <class Ch, class... Ts>
+    std::size_t pickOf(TypeList<Ts...>) {
+        return Ch::choose(bootComponent<Ts>()...).index();
+    }
+    template <class T>
+    T& bootComponent() {
+        return storage_.template get<typename Info::template At<Info::template providersInOrder<T>[0]>>();
+    }
+
+    template <class T, std::size_t... Js>
+    T* builtProvider(std::index_sequence<Js...>) {
+        T* found = nullptr;
+        ((found = found != nullptr ? found : builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()),
+         ...);
+        return found;
+    }
+    template <class T, class C>
+    T* builtAs() {
+        if constexpr (implements<C, T>()) {
+            Slot<C>& slot = storage_.template slot<C>();
+            if (slot.built()) return static_cast<T*>(&slot.get());
+        }
+        return nullptr;
     }
 
     // Calls visit.template operator()<T>() once per type a component depends on.
@@ -2294,27 +2681,19 @@ private:
         }
     }
 
-    template <class T, std::size_t... Js>
-    std::array<Binding, sizeof...(Js)> bindingsOf(std::index_sequence<Js...>) {
-        return {bindingOf<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()...};
-    }
-    template <class T, class C>
-    Binding bindingOf() {
-        C& component = storage_.template get<C>();
-        void* object = nullptr;
-        if constexpr (implements<C, T>()) object = static_cast<void*>(static_cast<T*>(&component));
-        return Binding{&static_cast<ComponentBase&>(component), object, isAlternative<T, C>};
-    }
-
-    // A provider that can't be used as a T is a compile error, and not bound.
-    template <class T, std::size_t... Js>
+    // A provider that can't be used as a T is a compile error, and not bound. Only built ones are.
+    template <class T, bool bootOnly, std::size_t... Js>
     void bindProviders(std::index_sequence<Js...>) {
-        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>(), ...);
+        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>, bootOnly>(), ...);
     }
-    template <class T, class C>
+    template <class T, class C, bool bootOnly>
     void bindProvider() {
-        if constexpr (implements<C, T>()) {
-            registry_.bind(typeId<T>(), bindingOf<T, C>());
+        if constexpr (implements<C, T>() && inStage<C, bootOnly>) {
+            Slot<C>& slot = storage_.template slot<C>();
+            if (!slot.built()) return;
+            C& component = slot.get();
+            registry_.bind(typeId<T>(), Binding{&static_cast<ComponentBase&>(component),
+                                                static_cast<void*>(static_cast<T*>(&component))});
         }
     }
 
@@ -2322,7 +2701,7 @@ private:
     static constexpr bool anyAsync(TypeList<Sorted...>) noexcept {
         return ((hasAsyncInit<Sorted> || hasAsyncStart<Sorted>) || ...);
     }
-    // The ordering edges by init position: what the async scheduler waits for.
+    // The ordering edges by position in init order: what the async scheduler waits for.
     static bool ordered(std::size_t k, std::size_t m) noexcept {
         return Info::graph[Info::order.index[k]][Info::order.index[m]];
     }
@@ -2336,18 +2715,27 @@ private:
     template <std::size_t... Ks>
     void dotNodes(std::string& out, const std::vector<std::string>& interfaces, std::index_sequence<Ks...>) const {
         (dotNode<typename Info::template At<Info::order.index[Ks]>>(out, Info::order.index[Ks],
-                                                                    interfaces[Info::order.index[Ks]],
-                                                                    registry_.disabled(Ks)),
+                                                                    interfaces[Info::order.index[Ks]]),
          ...);
     }
     template <class C>
-    static void dotNode(std::string& out, std::size_t i, std::string_view interfaces, bool disabled) {
+    void dotNode(std::string& out, std::size_t i, std::string_view interfaces) const {
         out += concat({"  n", std::to_string(i), " [label=\""});
         appendDotEscaped(out, typeName<C>());
         out += interfaces;
+        if (Info::boot[i]) out += "\\nboot";
+        dotOptionOf(out, i, std::make_index_sequence<Info::choiceCount>{});
         if constexpr (hasAsyncInit<C>) out += "\\nasync init";
         if constexpr (hasAsyncStart<C>) out += "\\nasync start";
-        out += disabled ? "\\n(disabled)\", color=gray, fontcolor=gray];\n" : "\"];\n";
+        const bool notPicked = picked_ && !storage_.template slot<C>().built();
+        out += notPicked ? "\\n(not picked)\", color=gray, fontcolor=gray];\n" : "\"];\n";
+    }
+    template <std::size_t... Ks>
+    static void dotOptionOf([[maybe_unused]] std::string& out, [[maybe_unused]] std::size_t i, std::index_sequence<Ks...>) {
+        ((Info::masks[i][Ks] != 0
+              ? (void)(out += "\\noption of ", appendDotEscaped(out, typeName<AtOrVoid<typename Info::Places::Choices, Ks>>()))
+              : (void)0),
+         ...);
     }
     template <class T, std::size_t... Js>
     static void dotInterfaces([[maybe_unused]] std::vector<std::string>& interfaces, std::index_sequence<Js...>) {
@@ -2358,7 +2746,7 @@ private:
         using C = typename Info::template At<i>;
         // A component that provides itself shows nothing.
         if constexpr (!std::is_same_v<C, T> && implements<C, T>()) {
-            interfaces[i] += isAlternative<T, C> ? "\\nalternative " : "\\nprovides ";
+            interfaces[i] += "\\nprovides ";
             appendDotEscaped(interfaces[i], typeName<T>());
         }
     }
@@ -2398,7 +2786,10 @@ private:
     }
 
     Registry registry_;  // declared first: outlives the components
+    std::unique_ptr<LateStage> late_;  // with choices: builds the rest in init(); outlives what it built
     Storage<typename Info::Sorted> storage_;
+    std::array<std::size_t, Info::choiceCount> picks_{};  // per choice, the option picked
+    bool picked_ = false;
 };
 
 template <class T>

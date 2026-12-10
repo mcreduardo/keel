@@ -1,4 +1,4 @@
-// Reading the lists a user writes (Split, ExpandBundles), and keel::Provides and keel::Alternative.
+// Reading the lists a user writes (Split, ExpandBundles), and keel::Provides and keel::Choice.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
@@ -6,6 +6,7 @@
 #include "markers.hpp"
 #include "type_list.hpp"
 
+#include <cstddef>
 #include <type_traits>
 
 namespace keel {
@@ -50,8 +51,6 @@ template <class T>
 inline constexpr bool isMarker = Split<T>::use != Use::required;
 template <class I>
 inline constexpr bool isMarker<Provides<I>> = true;
-template <class I>
-inline constexpr bool isMarker<Alternative<I>> = true;
 template <>
 inline constexpr bool isMarker<AsyncInit> = true;
 template <>
@@ -88,8 +87,6 @@ template <class T>
 struct StrippedImpl<All<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 struct StrippedImpl<Provides<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
-template <class T>
-struct StrippedImpl<Alternative<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 using Stripped = typename StrippedImpl<std::remove_cvref_t<T>>::type;
 
@@ -163,18 +160,36 @@ struct Provides {
 };
 
 namespace detail {
-// Lets keel know a component is an alternative of something without knowing I.
-struct AlternativeMarker {};
+// Lets keel know a type is a keel::Choice without knowing its options.
+struct ChoiceMarker {};
+
+template <class T, class... Ts>
+inline constexpr std::size_t indexIn = [] {
+    constexpr bool same[] = {std::is_same_v<T, Ts>...};
+    std::size_t i = 0;
+    while (i < sizeof...(Ts) && !same[i]) ++i;
+    return i;
+}();
 }  // namespace detail
 
-// Defined here, after couldBeComponent; checked as keel::Provides<I> is.
-template <class I>
-struct Alternative : detail::AlternativeMarker {
-    constexpr Alternative() noexcept {
-        static_assert(detail::couldBeComponent<I>,
-                      "keel: keel::Alternative<I> needs an interface I that a dependency could name: a class type, "
-                      "not const or volatile, not a reference, and not a keel marker (keel::Optional, keel::All, "
-                      "...). Write keel::Alternative<Cache>, not keel::Alternative<const Cache>.");
+template <class... Options>
+struct Choice : detail::ChoiceMarker {
+    /// Which option choose() picked; made by pick<Option>().
+    class Pick {
+    public:
+        constexpr std::size_t index() const noexcept { return index_; }
+
+    private:
+        friend struct Choice;
+        constexpr explicit Pick(std::size_t index) noexcept : index_(index) {}
+        std::size_t index_;
+    };
+
+    template <class Option>
+    static constexpr Pick pick() noexcept {
+        static_assert((std::is_same_v<Option, Options> || ...),
+                      "keel: pick<Option>() needs one of this keel::Choice's options, as listed");
+        return Pick(detail::indexIn<Option, Options...>);
     }
 };
 

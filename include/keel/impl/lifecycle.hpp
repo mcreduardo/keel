@@ -52,20 +52,22 @@ inline void Registry::deinitAll() noexcept {
 // so a dependency's hook happens-before its dependents'. No deadlock: the graph is acyclic.
 class Registry::Schedule {
 public:
-    Schedule(Registry& registry, Phase phase)
+    // The components from index begin on; those before it are done already.
+    Schedule(Registry& registry, Phase phase, std::size_t begin)
         : registry_(registry),
           phase_(phase),
-          size_(registry.components_.size()),
+          begin_(begin),
+          size_(registry.components_.size() - begin),
           async_(size_, 0),
           feedsAsync_(size_, 0),
           dependencies_(size_),
           status_(size_, Status::pending) {
         std::size_t asyncCount = 0;
         for (std::size_t i = 0; i < size_; ++i) {
-            async_[i] = registry_.runsAsync(phase_, i) ? 1 : 0;
+            async_[i] = registry_.runsAsync(phase_, begin_ + i) ? 1 : 0;
             asyncCount += async_[i];
             for (std::size_t j = 0; j < i; ++j) {
-                if (registry_.ordered_(i, j)) dependencies_[i].push_back(j);
+                if (registry_.ordered(begin_ + i, begin_ + j)) dependencies_[i].push_back(j);
             }
         }
         for (std::size_t i = size_; i-- > 0;) {
@@ -97,7 +99,7 @@ public:
                 threads_.emplace_back([this, i] { runAsync(i); });
             } catch (...) {  // std::system_error: no thread was created
                 // Recorded like a call that threw, so that timings() shows the failure.
-                registry_.record(phase_, *registry_.components_[i], std::chrono::steady_clock::now(), true);
+                registry_.record(phase_, *registry_.components_[begin_ + i], std::chrono::steady_clock::now(), true);
                 finish(i, std::current_exception());
                 break;
             }
@@ -142,7 +144,7 @@ private:
     void execute(std::size_t i) {
         std::exception_ptr error;
         try {
-            registry_.runOne(phase_, i);
+            registry_.runOne(phase_, begin_ + i);
         } catch (...) {
             error = std::current_exception();
         }
@@ -190,6 +192,7 @@ private:
 
     Registry& registry_;
     const Phase phase_;
+    const std::size_t begin_;
     const std::size_t size_;
     std::vector<unsigned char> async_;       // constant after construction
     std::vector<unsigned char> feedsAsync_;  // constant after construction
@@ -206,47 +209,45 @@ private:
 
 inline bool Registry::runsAsync(Phase phase, std::size_t i) const noexcept {
     const ComponentBase& c = *components_[i];
-    if (phase == Phase::init) return c.asyncInit_;
-    return c.asyncStart_ && c.state_ != ComponentBase::State::disabled;  // a disabled one has nothing to run
+    return phase == Phase::init ? c.asyncInit_ : c.asyncStart_;
 }
 
 inline void Registry::runOne(Phase phase, std::size_t i) {
     ComponentBase& c = *components_[i];
     if (phase == Phase::init) {
-        // Asked first: a disabled component's dependencies aren't checked.
-        if (c.conditional_ != nullptr && !c.conditional_->enabled()) {
-            c.state_ = ComponentBase::State::disabled;
-            return;
-        }
         c.checkDependencies();
         timed(Phase::init, c, &ComponentBase::init);
         c.state_ = ComponentBase::State::initialized;
     } else {
-        if (c.state_ == ComponentBase::State::disabled) return;
         timed(Phase::start, c, &ComponentBase::start);
         c.state_ = ComponentBase::State::started;
     }
 }
 
-inline void Registry::runPhase(Phase phase) {
+inline void Registry::runPhase(Phase phase, std::size_t begin) {
     bool anyAsync = false;
     if (ordered_ != nullptr && async_) {
-        for (std::size_t i = 0; i < components_.size(); ++i) anyAsync = anyAsync || runsAsync(phase, i);
+        for (std::size_t i = begin; i < components_.size(); ++i) anyAsync = anyAsync || runsAsync(phase, i);
     }
     if (!anyAsync) {  // everything on the calling thread, in init order
-        for (std::size_t i = 0; i < components_.size(); ++i) runOne(phase, i);
+        for (std::size_t i = begin; i < components_.size(); ++i) runOne(phase, i);
         return;
     }
-    Schedule schedule(*this, phase);
+    Schedule schedule(*this, phase, begin);
     schedule.run();
 }
 
 inline void Registry::init() {
     if (state_ != State::building) throw Error("keel: init() can be called only once per App");
-    timings_.reserve(4 * components_.size());  // see timed()
+    timings_.reserve(4 * (capacity_ > components_.size() ? capacity_ : components_.size()));  // see timed()
     state_ = State::initializing;
     try {
-        runPhase(Phase::init);
+        runPhase(Phase::init, 0);
+        if (lateStage_ != nullptr) {  // keel::Boot<...> is up: the choices, then the rest
+            const std::size_t first = components_.size();
+            lateStage_(lateContext_);
+            runPhase(Phase::init, first);
+        }
     } catch (...) {
         state_ = State::failed;
         deinitAll();  // roll back what was initialized, then report the init() failure
@@ -275,7 +276,7 @@ inline void Registry::start() {
     }
     state_ = State::starting;
     try {
-        runPhase(Phase::start);
+        runPhase(Phase::start, 0);
     } catch (...) {
         state_ = State::failed;
         stopAll();  // roll back what was started, then everything initialized

@@ -47,31 +47,12 @@ static_assert(!keel::isValid<Config, Logger, TwiceLogger>);
 // misnested All, listed once or twice.
 class ListedProvides : public keel::Component<keel::Provides<Storage>>, public Storage {};
 class TwiceListedProvides : public keel::Component<keel::Provides<Storage>, keel::Provides<Storage>>, public Storage {};
-class ListedAlternative : public keel::Component<keel::Alternative<Storage>>, public Storage, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
 class ListedAsync : public keel::Component<keel::AsyncInit> {};
 class ListedBundle : public keel::Component<keel::Bundle<Config, Logger>> {};
 static_assert(!keel::isValid<ListedProvides>);
 static_assert(!keel::isValid<TwiceListedProvides>);
-static_assert(!keel::isValid<ListedAlternative>);
 static_assert(!keel::isValid<ListedAsync>);
 static_assert(!keel::isValid<ListedBundle, Config, Logger>);
-
-// Both bases for one interface: checked when something refers to it.
-class ProvidesAndAlternative : public keel::Component<>, public keel::Alternative<Storage>,
-                               public keel::Provides<Storage>, public Storage, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class PrivateAlternative : public keel::Component<>, keel::Alternative<Storage>, public Storage,
-                           public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class MaybeStorageUser : public keel::Component<keel::Optional<Storage>> {};
-static_assert(keel::isValid<ProvidesAndAlternative>);
-static_assert(!keel::isValid<MaybeStorageUser, ProvidesAndAlternative>);
-static_assert(keel::isValid<PrivateAlternative>);
-static_assert(!keel::isValid<MaybeStorageUser, PrivateAlternative>);
 
 // Missing dependency.
 static_assert(!keel::isValid<Logger, Server>);
@@ -128,102 +109,98 @@ class UsesSelfProvidingClock : public keel::Component<SelfProvidingClock> {};
 static_assert(!keel::isValid<UsesClock, FakeClock>);
 static_assert(keel::isValid<UsesSelfProvidingClock, FakeSelfProvidingClock>);
 
-class RedisCache : public keel::Component<>, public keel::Alternative<Cache>, public Cache, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class MemoryCache : public keel::Component<>, public keel::Alternative<Cache>, public Cache, public keel::Conditional {
-    bool enabled() const override { return false; }
-};
+// Choices: an option exists only when picked; keel::Boot<...> holds what the choices read.
+class BootConfig : public keel::Component<> {};
+using Boot = keel::Boot<BootConfig>;
+class RedisCache : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
+class MemoryCache : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
 class PlainCache : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
 class UsesCache : public keel::Component<Cache> {};
 class AfterCache : public keel::Component<keel::After<Cache>> {};
 class MaybeCache : public keel::Component<keel::Optional<Cache>> {};
 class AnyCaches : public keel::Component<keel::Optional<keel::All<Cache>>> {};
 class AllCaches : public keel::Component<keel::All<Cache>> {};
-class UnconditionalCache : public keel::Component<>, public keel::Alternative<Cache>, public Cache {};
-static_assert(keel::isValid<UsesCache, RedisCache, MemoryCache>);
-static_assert(keel::isValid<MaybeCache, RedisCache, MemoryCache>);
-static_assert(keel::isValid<AnyCaches, RedisCache, MemoryCache>);
-static_assert(!keel::isValid<AllCaches, RedisCache, MemoryCache>);  // every provider is conditional
-static_assert(keel::isValid<AllCaches, RedisCache, PlainCache>);    // PlainCache is always there
-static_assert(!keel::isValid<UsesCache, RedisCache, PlainCache>);
-static_assert(keel::isValid<AfterCache, RedisCache, MemoryCache>);  // chosen at runtime: after each
-static_assert(!keel::isValid<AfterCache, RedisCache, PlainCache>);
-static_assert(keel::isValid<RedisCache, PlainCache>);  // nothing needs one Cache
-// An alternative of keel::Conditional itself, next to a dependency on keel::Conditional:
-// the passed checks of the two are distinct (isValid and compose agree).
-class AlternativeOfConditional : public keel::Component<>, public keel::Alternative<keel::Conditional>,
-                                 public keel::Conditional {
-    bool enabled() const override { return true; }
+struct CacheChoice : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose(const BootConfig&);
 };
-class UsesConditional : public keel::Component<keel::Conditional> {};
-static_assert(keel::isValid<AlternativeOfConditional, UsesConditional>);
-static_assert(keel::requireValid<AlternativeOfConditional, UsesConditional>);
-static_assert(!keel::isValid<UnconditionalCache>);  // even though nothing refers to Cache
+struct MaybeRedis : keel::Choice<RedisCache, keel::None> {
+    static Pick choose(const BootConfig&);
+};
+static_assert(keel::isValid<Boot, UsesCache, CacheChoice>);  // one Cache in every run
+static_assert(keel::isValid<Boot, MaybeCache, CacheChoice>);
+static_assert(keel::isValid<Boot, AnyCaches, CacheChoice>);
+static_assert(keel::isValid<Boot, AllCaches, CacheChoice>);
+static_assert(keel::isValid<Boot, AfterCache, CacheChoice>);
+static_assert(!keel::isValid<Boot, UsesCache, MaybeRedis>);  // not in every run
+static_assert(keel::isValid<Boot, MaybeCache, MaybeRedis>);
+static_assert(!keel::isValid<Boot, AllCaches, MaybeRedis>);
+static_assert(keel::isValid<Boot, AllCaches, MaybeRedis, PlainCache>);
+static_assert(!keel::isValid<Boot, UsesCache, CacheChoice, PlainCache>);  // two at once
+static_assert(!keel::isValid<Boot, AfterCache, MaybeRedis, PlainCache>);
+static_assert(keel::isValid<Boot, CacheChoice, PlainCache>);  // nothing needs one Cache
 
-// Conditional components: nothing may require one.
-class Uplink : public keel::Component<Config>, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class NeedsUplink : public keel::Component<Uplink> {};
-class MaybeUplink : public keel::Component<keel::Optional<Uplink>> {};
-class AfterUplink : public keel::Component<keel::After<Uplink>> {};
-class ConditionalNeedsUplink : public keel::Component<Uplink>, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class ConditionalDisk : public keel::Component<>, public keel::Provides<Storage>, public Storage,
-                        public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class PrivateConditional : public keel::Component<>, keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class OwnEnabled : public keel::Component<> {  // not conditional: its enabled() is its own
-public:
-    bool enabled() const { return false; }
-};
-class NeedsOwnEnabled : public keel::Component<OwnEnabled> {};
-static_assert(keel::isValid<Uplink, Config>);
-static_assert(!keel::isValid<NeedsUplink, Uplink, Config>);
-static_assert(keel::isValid<MaybeUplink, Uplink, Config>);
-static_assert(keel::isValid<AfterUplink, Uplink, Config>);
-static_assert(!keel::isValid<ConditionalNeedsUplink, Uplink, Config>);
-static_assert(!keel::isValid<UsesStorage, ConditionalDisk>);
-static_assert(keel::isValid<MaybeStorage, ConditionalDisk>);
-static_assert(!keel::isValid<PrivateConditional>);
-static_assert(keel::isValid<NeedsOwnEnabled, OwnEnabled>);
-
-// A concrete alternative is conditional: requiring it by its own type doesn't compile.
+// A component of an option: required from outside it, or from the same option.
 class NeedsRedis : public keel::Component<RedisCache> {};
-static_assert(!keel::isValid<NeedsRedis, RedisCache, MemoryCache>);
-
-// keel::Conditional inherited through a user's template base is detected.
-template <class... Deps>
-class Toggle : public keel::Component<Deps...>, public keel::Conditional {};
-class Feature : public Toggle<Config> {
-    bool enabled() const override { return true; }
+class MaybeRedisUser : public keel::Component<keel::Optional<RedisCache>> {};
+using RedisWithUser = keel::Bundle<RedisCache, NeedsRedis>;
+struct BundleChoice : keel::Choice<RedisWithUser, MemoryCache> {
+    static Pick choose(const BootConfig&);
 };
-class NeedsFeature : public keel::Component<Feature> {};
-class MaybeFeature : public keel::Component<keel::Optional<Feature>> {};
-static_assert(!keel::isValid<NeedsFeature, Feature, Config>);
-static_assert(keel::isValid<MaybeFeature, Feature, Config>);
-
-// An interface that derives from keel::Conditional makes its providers conditional.
-struct Light : public keel::Conditional {
-    virtual ~Light() = default;
+struct NeedsRedisChoice : keel::Choice<NeedsRedis, keel::None> {
+    static Pick choose(const BootConfig&);
 };
-class Lamp : public keel::Component<>, public keel::Provides<Light>, public Light {
-    bool enabled() const override { return true; }
-};
-class UsesLight : public keel::Component<Light> {};
-class MaybeLight : public keel::Component<keel::Optional<Light>> {};
-static_assert(!keel::isValid<UsesLight, Lamp>);
-static_assert(keel::isValid<MaybeLight, Lamp>);
+static_assert(!keel::isValid<Boot, NeedsRedis, CacheChoice>);
+static_assert(keel::isValid<Boot, MaybeRedisUser, CacheChoice>);
+static_assert(keel::isValid<Boot, UsesCache, BundleChoice>);
+static_assert(!keel::isValid<Boot, NeedsRedisChoice, CacheChoice>);  // another choice's option
 
-// A conditional component inside a bundle is checked like any other.
-using Uplinks = keel::Bundle<Uplink, Config>;
-static_assert(!keel::isValid<Uplinks, NeedsUplink>);
-static_assert(keel::isValid<Uplinks, MaybeUplink>);
+// Two independent choices.
+struct StorageChoice : keel::Choice<DiskStorage, MemoryStorage> {
+    static Pick choose(const BootConfig&);
+};
+static_assert(keel::isValid<Boot, UsesCache, CacheChoice, UsesStorage, StorageChoice>);
+
+// keel::Boot<...>: only what choose() reads, nothing outside it, listed once.
+class BootNeedsLogger : public keel::Component<Logger> {};
+struct ByLogger : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose(const BootNeedsLogger&);
+};
+struct ReadsConfig : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose(const Config&);
+};
+struct NoInput : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose();
+};
+static_assert(keel::isValid<keel::Boot<BootNeedsLogger, Logger, Config>, ByLogger>);
+static_assert(!keel::isValid<keel::Boot<BootNeedsLogger>, Logger, Config, ByLogger>);  // depends on main
+static_assert(!keel::isValid<keel::Boot<BootConfig, Config>, CacheChoice>);            // Config not needed
+static_assert(!keel::isValid<Boot, Config>);                                           // no choice
+static_assert(!keel::isValid<Boot, keel::Boot<>, CacheChoice>);                        // listed twice
+static_assert(!keel::isValid<Boot, Config, ReadsConfig>);                              // reads outside boot
+static_assert(keel::isValid<NoInput, UsesCache>);                                      // no boot needed
+
+// choose(): one static function, returning Pick, taking references.
+struct NoChoose : keel::Choice<RedisCache, MemoryCache> {};
+struct WrongReturn : keel::Choice<RedisCache, MemoryCache> {
+    static int choose(const BootConfig&);
+};
+struct ByValue : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose(BootConfig);
+};
+static_assert(!keel::isValid<Boot, NoChoose>);
+static_assert(!keel::isValid<Boot, WrongReturn>);
+static_assert(!keel::isValid<Boot, ByValue>);
+
+// Options: each once, no choice inside one, not also listed.
+struct Repeated : keel::Choice<RedisCache, RedisCache> {
+    static Pick choose(const BootConfig&);
+};
+struct Nested : keel::Choice<CacheChoice, keel::None> {
+    static Pick choose(const BootConfig&);
+};
+static_assert(!keel::isValid<Boot, Repeated>);
+static_assert(!keel::isValid<Boot, Nested>);
+static_assert(!keel::isValid<Boot, CacheChoice, RedisCache>);
 
 // Invalid entries.
 class ConstOptional : public keel::Component<keel::Optional<const Config>> {};
@@ -239,9 +216,9 @@ static_assert(!keel::isValid<Config, NestedOptional>);
 // Collections.
 class DatabaseCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
 class LeftOutCheck : public keel::Component<>, public HealthCheck {};
-class ConditionalCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck,
-                         public keel::Conditional {
-    bool enabled() const override { return true; }
+class OptionCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
+struct CheckChoice : keel::Choice<OptionCheck, keel::None> {
+    static Pick choose(const BootConfig&);
 };
 class AllChecks : public keel::Component<keel::All<HealthCheck>> {};
 class AnyChecks : public keel::Component<keel::Optional<keel::All<HealthCheck>>> {};
@@ -251,9 +228,9 @@ static_assert(keel::isValid<AnyChecks>);
 static_assert(!keel::isValid<AllChecks>);
 static_assert(!keel::isValid<AllChecks, DatabaseCheck, LeftOutCheck>);
 static_assert(!keel::isValid<AnyChecks, LeftOutCheck>);
-static_assert(!keel::isValid<AllChecks, ConditionalCheck>);
-static_assert(keel::isValid<AllChecks, ConditionalCheck, DatabaseCheck>);
-static_assert(keel::isValid<AnyChecks, ConditionalCheck>);
+static_assert(!keel::isValid<Boot, AllChecks, CheckChoice>);
+static_assert(keel::isValid<Boot, AllChecks, CheckChoice, DatabaseCheck>);
+static_assert(keel::isValid<Boot, AnyChecks, CheckChoice>);
 // A provider of HealthCheck that lists a collection of HealthCheck depends on itself: a cycle,
 // whatever the other providers are. So does a subclass that inherits both.
 class CompositeCheck : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthCheck>,
@@ -266,8 +243,8 @@ class AfterCheck : public keel::Component<keel::After<HealthCheck>>, public keel
 class AfterAllCheck : public keel::Component<keel::After<keel::All<HealthCheck>>>,
                       public keel::Provides<HealthCheck>, public HealthCheck {};
 static_assert(!keel::isValid<CompositeCheck>);
-static_assert(!keel::isValid<CompositeCheck, ConditionalCheck>);
-static_assert(!keel::isValid<CompositeCheck, ConditionalCheck, DatabaseCheck>);
+static_assert(!keel::isValid<Boot, CompositeCheck, CheckChoice>);
+static_assert(!keel::isValid<Boot, CompositeCheck, CheckChoice, DatabaseCheck>);
 static_assert(!keel::isValid<SubCompositeCheck, DatabaseCheck>);
 static_assert(!keel::isValid<OptionalCompositeCheck>);
 static_assert(!keel::isValid<AfterCheck>);
@@ -310,7 +287,6 @@ public:
     using Entries = int;
     using RequiredDependencies = keel::Bundle<>;
     using ListedProvides = void;
-    using ListedAlternatives = void;
     [[maybe_unused]] static constexpr bool uniqueEntries = false;
 };
 static_assert(keel::isValid<Config, OwnNames, UsesStorage>);

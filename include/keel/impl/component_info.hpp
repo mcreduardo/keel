@@ -17,29 +17,21 @@ namespace keel {
 
 namespace detail {
 
-// Provides<I> or Alternative<I> listed by mistake (InvalidDependency) still counts as
-// providing I, so that the mistake is the one error.
+// Provides<I> listed by mistake (InvalidDependency) still counts as providing I, so that the
+// mistake is the one error.
 template <class Entry>
 struct Listed {
     using provides = TypeList<>;
-    using alternatives = TypeList<>;
 };
 template <class I>
 struct Listed<Provides<I>> {
     using provides = TypeList<I>;
-    using alternatives = TypeList<>;
-};
-template <class I>
-struct Listed<Alternative<I>> {
-    using provides = TypeList<I>;
-    using alternatives = TypeList<I>;
 };
 template <class Entries>
 struct ListedIn;
 template <class... Entries>
 struct ListedIn<TypeList<Entries...>> {
-    using provides = Concat<typename Listed<Entries>::provides...>;
-    using alternatives = Concat<typename Listed<Entries>::alternatives...>;
+    using provides = Concat<TypeList<>, typename Listed<Entries>::provides...>;
 };
 
 // Deduced, so that members of C named like Component's own (Entries, ...) don't hide them.
@@ -59,11 +51,9 @@ using EntriesOf = typename ComponentInfo<C>::Entries;
 template <class C>
 using ListedOf = typename ComponentInfo<C>::Listed::provides;
 template <class C>
-using ListedAlternativesOf = typename ComponentInfo<C>::Listed::alternatives;
-template <class C>
 inline constexpr bool uniqueEntriesOf = ComponentOf<C>::uniqueEntries;
 
-// An entry init() checks: a required or Optional<T> dependency, which may resolve to alternatives.
+// An entry init() checks: a required or Optional<T> dependency.
 struct Need {
     TypeId id;
     std::string_view (*name)();
@@ -93,10 +83,6 @@ struct NeedsTable<TypeList<Entries...>> {
 };
 template <class C>
 using Needs = NeedsTable<typename NeedsImpl<EntriesOf<C>>::Checked>;
-
-// Public and once (else InaccessibleBase at compose time). False for an incomplete C.
-template <class C>
-inline constexpr bool isConditional = std::is_convertible_v<C*, Conditional*>;
 
 // Public and once (else InaccessibleBase at compose time).
 template <class C>

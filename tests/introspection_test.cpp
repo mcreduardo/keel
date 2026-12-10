@@ -39,10 +39,12 @@ class Part : public keel::Component<Deps...> {
     }
 };
 
-// A component that configuration turned off.
+// The option of a choice that is never picked.
 template <char Name, class... Deps>
-class OffPart : public keel::Component<Deps...>, public keel::Conditional {
-    bool enabled() const override { return false; }
+class OffPart : public keel::Component<Deps...> {};
+template <class Option>
+struct NeverPicked : keel::Choice<Option, keel::None> {
+    static typename NeverPicked::Pick choose() { return NeverPicked::template pick<keel::None>(); }
 };
 
 using A = Part<'A'>;
@@ -87,9 +89,9 @@ TEST(init_order_names_the_components_in_init_order) {
     CHECK(app.initOrder() == order);
 }
 
-TEST(init_order_includes_disabled_components) {
+TEST(init_order_includes_options_not_picked) {
     using Off = intro::OffPart<'O', A>;
-    auto app = keel::compose<Off, A>();
+    auto app = keel::compose<intro::NeverPicked<Off>, A>();
     app.init();
     CHECK(app.initOrder().size() == 2);
     CHECK(app.initOrder()[1] == keel::typeName<Off>());
@@ -146,9 +148,9 @@ TEST(a_failed_start_is_recorded_before_the_rollback) {
                                      {b, Phase::deinit, false}, {a, Phase::deinit, false}}));
 }
 
-TEST(a_disabled_component_has_no_timings) {
+TEST(an_option_not_picked_has_no_timings) {
     using Off = intro::OffPart<'O', A>;
-    auto app = keel::compose<Off, A>();
+    auto app = keel::compose<intro::NeverPicked<Off>, A>();
     app.run([] {});
     const std::string a(keel::typeName<A>());
     CHECK((intro::entries(app.timings()) == std::vector<intro::Entry>{{a, Phase::init, false},
@@ -182,11 +184,10 @@ struct Tracing;  // never composed
 
 class Config : public keel::Component<> {};
 class Disk : public keel::Component<Config>, public keel::Provides<Storage>, public Storage {};
-class Memory : public keel::Component<>, public keel::Alternative<Cache>, public Cache, public keel::Conditional {
-    bool enabled() const override { return true; }
-};
-class Redis : public keel::Component<>, public keel::Alternative<Cache>, public Cache, public keel::Conditional {
-    bool enabled() const override { return false; }
+class Memory : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
+class Redis : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
+struct CacheChoice : keel::Choice<Memory, Redis> {
+    static Pick choose(const Config&) { return pick<Memory>(); }
 };
 class Migrations : public keel::Component<> {};
 class Metrics : public keel::Component<> {};
@@ -237,40 +238,40 @@ class Labelled : public keel::Component<> {};
 
 TEST(to_dot_draws_components_and_edges) {
     using namespace intro;
-    auto app = keel::compose<Server, Plugins, Ping, Memory, Redis, Disk, Config, Migrations, Metrics>();
-    // Nodes and edges in init order (Ping, Plugins, Memory, Redis, Config, Disk,
-    // Migrations, Metrics, Server); node n<i> is the i-th component of the list.
+    auto app = keel::compose<Server, Plugins, Ping, CacheChoice, Disk, keel::Boot<Config>, Migrations, Metrics>();
+    // Nodes and edges in init order, keel::Boot<...> first; node n<i> is the i-th component
+    // of keel::Boot<...>, then the main list, then the options.
     const std::string expected = R"(digraph keel {
   rankdir=LR;
   node [shape=box];
-  n2 [label="intro::Ping\nprovides intro::Check"];
-  n1 [label="intro::Plugins"];
-  n3 [label="intro::Memory\nalternative intro::Cache"];
-  n4 [label="intro::Redis\nalternative intro::Cache"];
-  n6 [label="intro::Config"];
-  n5 [label="intro::Disk\nprovides intro::Storage"];
-  n7 [label="intro::Migrations"];
-  n8 [label="intro::Metrics"];
-  n0 [label="intro::Server"];
-  n1 -> n2 [style="bold,dashed", label="intro::Check"];
-  n5 -> n6;
-  n0 -> n5 [label="intro::Storage"];
-  n0 -> n3 [label="intro::Cache"];
-  n0 -> n4 [label="intro::Cache"];
-  n0 -> n8 [style=dashed];
-  n0 -> n7 [style=dotted, arrowhead=empty];
-  n0 -> n2 [style=bold, label="intro::Check"];
+  n0 [label="intro::Config\nboot"];
+  n3 [label="intro::Ping\nprovides intro::Check"];
+  n2 [label="intro::Plugins"];
+  n4 [label="intro::Disk\nprovides intro::Storage"];
+  n5 [label="intro::Migrations"];
+  n6 [label="intro::Metrics"];
+  n7 [label="intro::Memory\nprovides intro::Cache\noption of intro::CacheChoice"];
+  n8 [label="intro::Redis\nprovides intro::Cache\noption of intro::CacheChoice"];
+  n1 [label="intro::Server"];
+  n2 -> n3 [style="bold,dashed", label="intro::Check"];
+  n4 -> n0;
+  n1 -> n4 [label="intro::Storage"];
+  n1 -> n7 [label="intro::Cache"];
+  n1 -> n8 [label="intro::Cache"];
+  n1 -> n6 [style=dashed];
+  n1 -> n5 [style=dotted, arrowhead=empty];
+  n1 -> n3 [style=bold, label="intro::Check"];
 }
 )";
     CHECK(app.toDot() == expected);
 
-    // After init(), the disabled alternative is gray; its edges stay.
+    // After init(), the option not picked is gray; its edges stay.
     app.init();
-    std::string disabled = expected;
-    const std::string redis = R"(n4 [label="intro::Redis\nalternative intro::Cache"];)";
-    disabled.replace(disabled.find(redis), redis.size(),
-                     R"x(n4 [label="intro::Redis\nalternative intro::Cache\n(disabled)", color=gray, fontcolor=gray];)x");
-    CHECK(app.toDot() == disabled);
+    std::string picked = expected;
+    const std::string redis = R"(n8 [label="intro::Redis\nprovides intro::Cache\noption of intro::CacheChoice"];)";
+    picked.replace(picked.find(redis), redis.size(),
+                   R"x(n8 [label="intro::Redis\nprovides intro::Cache\noption of intro::CacheChoice\n(not picked)", color=gray, fontcolor=gray];)x");
+    CHECK(app.toDot() == picked);
 }
 
 namespace intro {
@@ -295,8 +296,6 @@ TEST(to_dot_shows_the_interfaces_something_refers_to) {
     CHECK((labels(keel::compose<Reader, FastFlash>().toDot()) ==
            std::vector<std::string>{"intro::FastFlash\nprovides intro::Storage", "intro::Reader", "intro::Storage"}));
     CHECK((labels(keel::compose<Flash>().toDot()) == std::vector<std::string>{"intro::Flash"}));
-    // An alternative of an interface nothing refers to is shown without "alternative".
-    CHECK((labels(keel::compose<Memory>().toDot()) == std::vector<std::string>{"intro::Memory"}));
     // keel::After<Gauge> refers to Gauge too.
     CHECK((labels(keel::compose<AfterFlash, Flash>().toDot()) ==
            std::vector<std::string>{"intro::Flash\nprovides intro::Gauge", "intro::AfterFlash", "intro::Gauge"}));

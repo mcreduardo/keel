@@ -23,48 +23,33 @@ namespace detail {
 // Asked for each I something refers to, since C++20 can't list a class's bases. Traits only:
 // evaluated for every component and referred type. The mistakes come last (`>= notDerived`).
 enum class Provision : unsigned char { none, declared, notDerived, inaccessible };
-// Marker is keel::Provides or keel::Alternative.
-template <template <class> class Marker, class C, class I>
-constexpr Provision provisionVia() {
+template <class C, class I>
+constexpr Provision provisionOf() {
     if constexpr (!couldBeComponent<I>) {
         return Provision::none;
-    } else if constexpr (std::is_convertible_v<C*, Marker<I>*>) {
+    } else if constexpr (std::is_convertible_v<C*, Provides<I>*>) {
         return std::is_convertible_v<C*, I*> ? Provision::declared : Provision::notDerived;
     } else {
-        return hiddenBase<Marker<I>, C> ? Provision::inaccessible : Provision::none;
+        return hiddenBase<Provides<I>, C> ? Provision::inaccessible : Provision::none;
     }
 }
 template <class C, class I>
-inline constexpr Provision provision = provisionVia<Provides, C, I>();
-template <class C, class I>
-inline constexpr Provision alternativeProvision = provisionVia<Alternative, C, I>();
+inline constexpr Provision provision = provisionOf<C, I>();
 
 template <class C, class I>
 inline constexpr bool providesBase = provision<C, I> == Provision::declared || provision<C, I> == Provision::notDerived;
-template <class C, class I>
-inline constexpr bool alternativeBase =
-    alternativeProvision<C, I> == Provision::declared || alternativeProvision<C, I> == Provision::notDerived;
 
-// Reported per mistaken provider, the first that applies.
+// Reported per mistaken provider.
 template <class C, class I>
-inline constexpr bool brokenProvider = provision<C, I> >= Provision::notDerived ||
-                                       alternativeProvision<C, I> >= Provision::notDerived ||
-                                       (providesBase<C, I> && alternativeBase<C, I>);
+inline constexpr bool brokenProvider = provision<C, I> >= Provision::notDerived;
 template <class C, class I>
-using ProviderFailure = std::conditional_t<
-    provision<C, I> == Provision::inaccessible, InaccessibleBase<C, Provides<I>>,
-    std::conditional_t<alternativeProvision<C, I> == Provision::inaccessible, InaccessibleBase<C, Alternative<I>>,
-                       std::conditional_t<providesBase<C, I> && alternativeBase<C, I>, ProvidesAndAlternative<C, I>,
-                                          NotDerivedFromInterface<C, I>>>>;
+using ProviderFailure = std::conditional_t<provision<C, I> == Provision::inaccessible, InaccessibleBase<C, Provides<I>>,
+                                           NotDerivedFromInterface<C, I>>;
 
+// Provides<T> listed by mistake, or a C that can't be used as a T, count too, so that
+// InvalidDependency or NotDerivedFromInterface is the one error.
 template <class T, class C>
-inline constexpr bool isAlternative = alternativeBase<C, T> || contains<T, ListedAlternativesOf<C>>;
-
-// Provides<T>/Alternative<T> listed by mistake, or a C that can't be used as a T, count too,
-// so that InvalidDependency or NotDerivedFromInterface is the one error.
-template <class T, class C>
-inline constexpr bool isProvider =
-    std::is_same_v<T, C> || providesBase<C, T> || alternativeBase<C, T> || contains<T, ListedOf<C>>;
+inline constexpr bool isProvider = std::is_same_v<T, C> || providesBase<C, T> || contains<T, ListedOf<C>>;
 
 template <class T, class Entry>
 inline constexpr bool isDependencyOn = validEntry<Entry> && std::is_same_v<typename Split<Entry>::target, T>;
@@ -83,22 +68,33 @@ struct ProviderFailuresOf<TypeList<Failures...>> {
     using type = ProviderFailures<Failures...>;
 };
 
-// What a lookup of one T resolves to; each place that looks T up reports its own diagnostic.
+template <class List, std::size_t I>
+struct AtOrVoidImpl {
+    using type = void;
+};
+template <class T, class... Ts, std::size_t I>
+struct AtOrVoidImpl<TypeList<T, Ts...>, I> : AtOrVoidImpl<TypeList<Ts...>, I - 1> {};
+template <class T, class... Ts>
+struct AtOrVoidImpl<TypeList<T, Ts...>, 0> {
+    using type = T;
+};
+template <class List, std::size_t I>
+using AtOrVoid = typename AtOrVoidImpl<List, I>::type;
+
+// What a lookup of one T resolves to, where the one looking is; each place reports its own diagnostic.
 enum class Resolution : unsigned char {
-    single,       // one provider, not a keel::Conditional
-    chosen,       // keel::Alternative<T>s only, chosen at runtime
-    conditional,  // one provider, a keel::Conditional
+    single,     // exactly one provider whenever the one looking is there
+    partial,    // at most one, but only in some options of choices
     none,
-    mixed,        // keel::Provides<T> and keel::Alternative<T> providers
-    ambiguous,    // several providers, not alternatives
-    broken        // a provider that can't be used as a T
+    ambiguous,  // possibly several at once
+    broken      // a provider that can't be used as a T
 };
 
-template <class List>
+template <class List, class Places>
 struct Composition;
 
-template <class... Cs>
-struct Composition<TypeList<Cs...>> {
+template <class... Cs, class PlacesT>
+struct Composition<TypeList<Cs...>, PlacesT> {
     static constexpr std::size_t size = sizeof...(Cs);
     using Row = std::array<bool, size>;
 
@@ -122,34 +118,100 @@ struct Composition<TypeList<Cs...>> {
     template <class T>
     using Providers = typename KeepIf<TypeList<Cs...>, providers<T>, Indices>::type;
 
-    // Several providers are fine for one T if each is a keel::Alternative<T>.
-    template <class T>
-    static constexpr Row alternatives{isAlternative<T, Cs>...};
-    template <class T>
-    static constexpr std::size_t alternativeCount = count(alternatives<T>);
-    template <class T>
-    static constexpr bool chosenAtRuntime = providerCount<T> > 0 && alternativeCount<T> == providerCount<T>;
-    // Reported once per T as MixedProviders, not once per place that needs one T.
-    template <class T>
-    static constexpr bool mixedProviders = alternativeCount<T> > 0 && alternativeCount<T> < providerCount<T>;
-    template <class T>
-    static constexpr Row plainProviders{(isProvider<T, Cs> && !isAlternative<T, Cs>)...};
-    template <class T>
-    using Mixed = MixedProviders<T, typename KeepIf<TypeList<Cs...>, plainProviders<T>, Indices>::type,
-                                 typename KeepIf<TypeList<Cs...>, alternatives<T>, Indices>::type>;
+    // Where each component is (layout.hpp): keel::Boot<...>, always (boot or main list), or the
+    // options of each choice that contain it (bit o of masks[i][k]).
+    using Places = PlacesT;
+    static constexpr std::size_t choiceCount = Places::choiceCount;
+    static constexpr Row boot{Places::template boot<Cs>...};
+    static constexpr Row always{Places::template always<Cs>...};
+    static constexpr std::array<typename Places::Masks, size> masks{Places::template masks<Cs>...};
 
-    static constexpr Row conditionals{isConditional<Cs>...};
+    // How many providers exist in a run: at least one for sure, and at most `most`. Choice k is
+    // fixed to option o when the one looking is in that option; k == choiceCount fixes none.
+    struct Bounds {
+        bool sure;
+        std::size_t most;
+    };
+    static constexpr Bounds boundsIn(const Row& p, std::size_t fixedChoice, std::size_t fixedOption) {
+        std::size_t certain = 0;
+        std::size_t optional = 0;
+        for (std::size_t i = 0; i < size; ++i) {
+            if (p[i]) ++(always[i] ? certain : optional);
+        }
+        bool sure = certain > 0;
+        std::size_t most = 0;  // a provider in several choices counts in each: capped below
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            std::size_t best = 0;
+            bool covered = true;
+            for (std::size_t o = 0; o < Places::optionCounts[k]; ++o) {
+                if (k == fixedChoice && o != fixedOption) continue;
+                std::size_t n = 0;
+                for (std::size_t i = 0; i < size; ++i) {
+                    if (p[i] && !always[i] && ((masks[i][k] >> o) & 1) != 0) ++n;
+                }
+                best = n > best ? n : best;
+                covered = covered && n > 0;
+            }
+            most += best;
+            sure = sure || covered;
+        }
+        return {sure, certain + (most < optional ? most : optional)};
+    }
+    // In every run the user (index; size for the composition root) is part of.
+    static constexpr Bounds boundsFor(const Row& p, std::size_t user) {
+        if (user == size || always[user]) return boundsIn(p, choiceCount, 0);
+        Bounds out{true, 0};
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            for (std::size_t o = 0; o < Places::optionCounts[k]; ++o) {
+                if (((masks[user][k] >> o) & 1) == 0) continue;
+                const Bounds b = boundsIn(p, k, o);
+                out.sure = out.sure && b.sure;
+                out.most = b.most > out.most ? b.most : out.most;
+            }
+        }
+        return out;
+    }
+
     template <class T>
-    static constexpr Resolution resolutionOf() {
+    static constexpr Resolution resolutionFor(std::size_t user) {
         if (brokenCount<T> > 0) return Resolution::broken;
         if (providerCount<T> == 0) return Resolution::none;
-        if (chosenAtRuntime<T>) return Resolution::chosen;
-        if (mixedProviders<T>) return Resolution::mixed;
-        if (providerCount<T> > 1) return Resolution::ambiguous;
-        return conditionals[first(providers<T>)] ? Resolution::conditional : Resolution::single;
+        const Bounds b = boundsFor(providers<T>, user);
+        if (b.most > 1) return Resolution::ambiguous;
+        return b.sure ? Resolution::single : Resolution::partial;
     }
+    // user: the index of the component looking, or size for the composition root.
+    template <class T, std::size_t user = size>
+    static constexpr Resolution resolution = resolutionFor<T>(user);
+
+    // Some provider of T is in an option: which one exists is known after the choices.
     template <class T>
-    static constexpr Resolution resolution = resolutionOf<T>();
+    static constexpr bool chosen = [] {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (providers<T>[i] && !always[i]) return true;
+        }
+        return false;
+    }();
+    // The first choice an option of which holds a provider of T (void if none): named in diagnostics.
+    template <class T>
+    static constexpr std::size_t choiceIndexOf = [] {
+        for (std::size_t k = 0; k < choiceCount; ++k) {
+            for (std::size_t i = 0; i < size; ++i) {
+                if (providers<T>[i] && !always[i] && masks[i][k] != 0) return k;
+            }
+        }
+        return choiceCount;
+    }();
+    template <class T>
+    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T>>;
+    // A boot component may only use boot components.
+    template <class T>
+    static constexpr bool outsideBoot = [] {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (providers<T>[i] && !boot[i]) return true;
+        }
+        return false;
+    }();
 
     // What a lookup of T finds, in init order.
     template <class T>
@@ -191,9 +253,6 @@ struct Composition<TypeList<Cs...>> {
     template <class T>
     using RootBroken = std::conditional_t<(brokenCount<T> == 0 || dependentCount<T> > 0), Passed, Broken<T>>;
 
-    template <class T>
-    static constexpr Row unconditionalProviders{(isProvider<T, Cs> && !isConditional<Cs>)...};
-
     // For a dependency of C on T: the likely forgotten keel::Provides<T>.
     template <class C, class T>
     static constexpr Row derived{(!std::is_same_v<C, Cs> && !isProvider<T, Cs> && implements<Cs, T>())...};
@@ -213,22 +272,22 @@ struct Composition<TypeList<Cs...>> {
             } else {
                 return Outcome<Passed>{};  // one error per type the list is wrong about
             }
-        } else if constexpr (resolution<T> == Resolution::broken) {
+        } else if constexpr (resolution<T, index<C>> == Resolution::broken) {
             if constexpr (reportsBroken<C, T>) {
                 return Outcome<Broken<T>>{};
             } else {
                 return Outcome<Passed>{};
             }
-        } else if constexpr (resolution<T> == Resolution::none || collection) {
+        } else if constexpr (boot[index<C>] && outsideBoot<T> && !isProvider<T, C>) {
+            return Outcome<BootDependsOnMain<C, T>>{};
+        } else if constexpr (resolution<T, index<C>> == Resolution::none || collection) {
             return checkAbsent<C, T, use>();
         } else if constexpr (isProvider<T, C>) {
             return Outcome<Passed>{};  // C depends on itself: the cycle is the one error
-        } else if constexpr (resolution<T> == Resolution::mixed) {
-            return Outcome<Mixed<T>>{};
-        } else if constexpr (resolution<T> == Resolution::ambiguous) {
+        } else if constexpr (resolution<T, index<C>> == Resolution::ambiguous) {
             return Outcome<AmbiguousDependency<C, T, Providers<T>>>{};
-        } else if constexpr (resolution<T> == Resolution::conditional && use == Use::required) {
-            return Outcome<RequiredConditional<C, T, FirstOr<Providers<T>, void>>>{};
+        } else if constexpr (resolution<T, index<C>> == Resolution::partial && use == Use::required) {
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
         } else {
             return Outcome<Passed>{};
         }
@@ -243,8 +302,8 @@ struct Composition<TypeList<Cs...>> {
             return Outcome<MissingDependency<C, T>>{};
         } else if constexpr (use == Use::all && providerCount<T> == 0) {
             return Outcome<MissingProvider<C, T>>{};
-        } else if constexpr (use == Use::all && count(unconditionalProviders<T>) == 0 && !isProvider<T, C>) {
-            return Outcome<OnlyConditionalProviders<C, T, Providers<T>>>{};
+        } else if constexpr (use == Use::all && !isProvider<T, C> && !boundsFor(providers<T>, index<C>).sure) {
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
         } else {
             return Outcome<Passed>{};  // absent and optional or ordering only, or a collection
         }
@@ -253,8 +312,8 @@ struct Composition<TypeList<Cs...>> {
     using Check = typename decltype(check<std::type_identity<C>, Entry>())::type;
 
     // A collection: every provider, C included (a cycle). An entry on one T: C itself if it
-    // provides T (a cycle, whatever the others), else none for several non-alternative
-    // providers, so it is reported as ambiguous, not as a cycle too.
+    // provides T (a cycle, whatever the others), else none if several may exist at once, so
+    // it is reported as ambiguous, not as a cycle too.
     template <class C, class Entry>
     static constexpr Row edgesOf() {
         using T = typename Split<Entry>::target;
@@ -266,7 +325,7 @@ struct Composition<TypeList<Cs...>> {
             row = providers<T>;
         } else if constexpr (isProvider<T, C>) {
             row[index<C>] = true;
-        } else if constexpr (providerCount<T> <= 1 || chosenAtRuntime<T>) {
+        } else if constexpr (boundsFor(providers<T>, index<C>).most <= 1) {
             row = providers<T>;
         }
         return row;
@@ -285,7 +344,7 @@ struct Composition<TypeList<Cs...>> {
     static constexpr Row row = rowOf<C>(EntriesOf<C>{});
 
     static constexpr Graph<size> graph{row<Cs>...};
-    static constexpr TopologicalOrder<size> order = topologicalOrder(graph);
+    static constexpr TopologicalOrder<size> order = topologicalOrder(graph, boot);  // keel::Boot<...> first
     static constexpr bool acyclic = order.count == size;
     static constexpr Row onCycle = acyclic ? Row{} : componentsOnCycles(graph, order.placed);
 

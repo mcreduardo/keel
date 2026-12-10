@@ -1,5 +1,5 @@
 // Lookups after init() don't allocate: getComponent<T>(), findComponent<T>() (found or
-// not), through an interface or an alternative, and App::getComponent<T>(). getAll<I>()
+// not), through an interface or a choice's option, and App::getComponent<T>(). getAll<I>()
 // returns a vector, so it allocates that, once, and nothing else.
 //
 // Its own executable, because it replaces the global operator new to count allocations.
@@ -61,14 +61,11 @@ public:
     virtual ~Cache() = default;
 };
 
-class RedisCache : public keel::Component<Config>, public keel::Alternative<Cache>, public Cache,
-                   public keel::Conditional {
-    bool enabled() const override { return getComponent<Config>().redis; }
-};
+class RedisCache : public keel::Component<Config>, public keel::Provides<Cache>, public Cache {};
+class MemoryCache : public keel::Component<Config>, public keel::Provides<Cache>, public Cache {};
 
-class MemoryCache : public keel::Component<Config>, public keel::Alternative<Cache>, public Cache,
-                    public keel::Conditional {
-    bool enabled() const override { return !getComponent<Config>().redis; }
+struct CacheChoice : keel::Choice<RedisCache, MemoryCache> {
+    static Pick choose(const Config& config) { return config.redis ? pick<RedisCache>() : pick<MemoryCache>(); }
 };
 
 class Check {
@@ -91,7 +88,7 @@ public:
     void lookUpOne(const Logger* logger, const Cache* cache) const {
         CHECK(&getComponent<Logger>() == logger);
         CHECK(findComponent<Metrics>() == nullptr);  // not composed
-        CHECK(&getComponent<Cache>() == cache);      // the alternative init() chose
+        CHECK(&getComponent<Cache>() == cache);      // the option init() picked
     }
     std::size_t checks() const { return getAll<Check>().size(); }
     std::size_t plugins() const { return getAll<Plugin>().size(); }
@@ -110,7 +107,7 @@ public:
 using namespace alloc;
 
 TEST(lookups_after_init_do_not_allocate) {
-    auto app = keel::compose<Config, Logger, RedisCache, MemoryCache, DiskCheck, NetCheck, Server, Client>();
+    auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
     app.init();
     const Server& server = app.getComponent<Server>();
     const Client& client = app.getComponent<Client>();
@@ -121,14 +118,14 @@ TEST(lookups_after_init_do_not_allocate) {
             server.lookUpOne(logger, cache);
             client.lookUpOne(&server, logger);
             CHECK(&app.getComponent<Logger>() == logger);
-            CHECK(&app.getComponent<Cache>() == cache);  // an alternative, from the root
+            CHECK(&app.getComponent<Cache>() == cache);  // an option, from the root
         }
     });
     CHECK(count == 0);
 }
 
 TEST(get_all_allocates_only_its_result) {
-    auto app = keel::compose<Config, Logger, RedisCache, MemoryCache, DiskCheck, NetCheck, Server, Client>();
+    auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
     app.init();
     const Server& server = app.getComponent<Server>();
     std::size_t found = 0;

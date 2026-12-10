@@ -8,12 +8,9 @@ struct Cache {
     virtual int kind() = 0;
 };
 
-class RedisCache : public keel::Component<>, public keel::Alternative<Cache>, public Cache, public keel::Conditional {
+class RedisCache : public keel::Component<>, public keel::Provides<Cache>, public Cache {
 public:
     int kind() override { return 1; }
-
-private:
-    bool enabled() const override { return true; }
 };
 class MemoryCache : public keel::Component<>, public keel::Provides<Cache> {};
 

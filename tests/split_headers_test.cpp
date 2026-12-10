@@ -1,6 +1,6 @@
 // Builds against the development headers in include/keel/ instead of the generated keel.hpp,
 // so that the parts keep compiling on their own (the amalgamate_check test keeps keel.hpp
-// in sync with them). Touches each part: markers, interfaces, collections, conditional
+// in sync with them). Touches each part: markers, interfaces, collections, boot, choices
 // and async components, the lifecycle, introspection and run().
 #include <keel/keel.hpp>
 
@@ -25,8 +25,10 @@ public:
     std::vector<std::string> lines;
 };
 
-class Uplink : public keel::Component<Config>, public keel::Conditional {
-    bool enabled() const override { return getComponent<Config>().uplink; }
+class Uplink : public keel::Component<Config> {};
+
+struct UplinkChoice : keel::Choice<Uplink, keel::None> {
+    static Pick choose(const Config& config) { return config.uplink ? pick<Uplink>() : pick<keel::None>(); }
 };
 
 struct Check {
@@ -48,11 +50,11 @@ public:
     }
 };
 
-using Core = keel::Bundle<Config, Recorder>;
-using ServiceApp = keel::App<Service, Uplink, DiskCheck, Core>;
-static_assert(keel::isValid<Service, Uplink, DiskCheck, Core>);
+using Core = keel::Bundle<Recorder, DiskCheck>;
+using ServiceApp = keel::App<keel::Boot<Config>, Service, UplinkChoice, Core>;
+static_assert(keel::isValid<keel::Boot<Config>, Service, UplinkChoice, Core>);
 static_assert(!keel::isValid<Service>);
-static_assert(keel::requireValid<Core>);
+static_assert(keel::requireValid<Config, Core>);
 static_assert(ServiceApp::initOrder().back() == keel::typeName<Service>());
 
 }  // namespace split

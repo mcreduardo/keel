@@ -9,10 +9,11 @@
 #include "impl/markers.hpp"
 #include "impl/introspection.hpp"
 
-// Detail: type lists, type names and ids, reading the user's lists.
+// Detail: type lists, type names and ids, reading the user's lists and their layout.
 #include "impl/type_list.hpp"
 #include "impl/type_name.hpp"
 #include "impl/lists.hpp"
+#include "impl/layout.hpp"
 
 // Public: keel::Component<...>, the base class of every component.
 #include "impl/component.hpp"

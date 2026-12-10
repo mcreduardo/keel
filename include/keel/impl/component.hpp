@@ -29,8 +29,7 @@ struct Need;
 // What a lookup finds. Defined before keel::Component<...>, whose getAll<I>() reads it.
 struct Binding {
     ComponentBase* owner;
-    void* object;      // the component, or its interface subobject; cast back to the bound type only
-    bool alternative;  // bound through keel::Alternative<>: chosen at runtime
+    void* object;  // the component, or its interface subobject; cast back to the bound type only
 };
 
 // Defined in diagnostics.hpp; keel::Component<...>'s constructor instantiates it.
@@ -62,23 +61,20 @@ private:
     template <class...>
     friend class keel::Component;
 
-    // A stopped component is initialized again; a disabled one stays disabled.
-    enum class State : unsigned char { created, initialized, started, deinitialized, disabled };
+    // A stopped component is initialized again.
+    enum class State : unsigned char { created, initialized, started, deinitialized };
 
     void* lookup(TypeId id, std::string_view dependency, bool required) const;
-    // Every component bound to id, in init order; pass each one to useIfEnabled().
+    // Every component bound to id, in init order; pass each one to use().
     const std::vector<Binding>& lookupAll(TypeId id, std::string_view dependency) const;
-    // nullptr if the binding is disabled.
-    void* useIfEnabled(const Binding& binding, std::string_view dependency) const;
     void checkCanUse(std::string_view accessor, std::string_view dependency) const;
     void* use(const Binding& binding, std::string_view dependency) const;
-    // Before init(): only keel::Alternative<>s can fail this; the rest is checked at compile time.
+    // Before init(): checked at compile time already; this catches a lookup that would still fail.
     void checkDependencies() const;
 
     Registry* registry_ = nullptr;
     std::span<const Need> needs_;  // the entries of the keel::Component<...> list that init() checks
     std::string_view name_;
-    const Conditional* conditional_ = nullptr;  // the component, if it is a keel::Conditional
     bool asyncInit_ = false;
     bool asyncStart_ = false;
 
@@ -117,12 +113,12 @@ public:
     Component() noexcept { static_assert(sizeof(detail::ComponentListCheck<Component>) > 0); }
 
 protected:
-    /// A required dependency, usable from init() (or enabled()) on.
+    /// A required dependency, usable from init() on.
     template <class T>
     T& getComponent() const {
         if constexpr (baseMarker<T> && checkedAccess<T>) {
             static_assert(!baseMarker<T>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<T>) {
             static_assert(!detail::contains<T, OptionalDependencies>,
@@ -140,12 +136,12 @@ protected:
         return *static_cast<T*>(lookup(detail::typeId<T>(), detail::typeName<T>(), true));
     }
 
-    /// An optional dependency, or nullptr if not composed or disabled.
+    /// An optional dependency, or nullptr if not composed (or in an option not picked).
     template <class T>
     T* findComponent() const {
         if constexpr (baseMarker<T> && checkedAccess<T>) {
             static_assert(!baseMarker<T>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<T>) {
             static_assert(!detail::contains<T, RequiredDependencies>,
@@ -165,12 +161,12 @@ protected:
         return static_cast<T*>(lookup(detail::typeId<T>(), detail::typeName<T>(), false));
     }
 
-    /// Every enabled provider of I, in init order.
+    /// Every provider of I, in init order (of the options, only those picked).
     template <class I>
     std::vector<I*> getAll() const {
         if constexpr (baseMarker<I> && checkedAccess<I>) {
             static_assert(!baseMarker<I>,
-                          "keel: keel::Provides<I>, keel::Alternative<I>, keel::AsyncInit and keel::AsyncStart are "
+                          "keel: keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are "
                           "base classes, not dependencies: there is no component to look up");
         } else if constexpr (checkedAccess<I>) {
             static_assert(!detail::contains<I, RequiredDependencies>,
@@ -194,7 +190,7 @@ protected:
         std::vector<I*> out;
         out.reserve(bindings.size());  // the one allocation, if any provider exists
         for (const detail::Binding& b : bindings) {
-            if (void* p = useIfEnabled(b, name)) out.push_back(static_cast<I*>(p));
+            out.push_back(static_cast<I*>(use(b, name)));
         }
         return out;
     }

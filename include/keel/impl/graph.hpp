@@ -22,9 +22,9 @@ struct TopologicalOrder {
 };
 
 // Kahn's algorithm, always placing the earliest ready component, so independent components
-// keep the compose<...> order. O(N²).
+// keep the compose<...> order; a ready component of `first` goes before any other. O(N²).
 template <std::size_t N>
-constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph) {
+constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph, const std::array<bool, N>& first) {
     TopologicalOrder<N> o;
     std::array<std::size_t, N> waitingFor{};  // dependencies not placed yet
     for (std::size_t i = 0; i < N; ++i) {
@@ -32,6 +32,9 @@ constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph) {
     }
     while (o.count < N) {
         std::size_t next = N;
+        for (std::size_t i = 0; i < N && next == N; ++i) {
+            if (first[i] && !o.placed[i] && waitingFor[i] == 0) next = i;
+        }
         for (std::size_t i = 0; i < N && next == N; ++i) {
             if (!o.placed[i] && waitingFor[i] == 0) next = i;
         }

@@ -31,23 +31,36 @@ public:
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
+    // position: the component's place in the App's init order (of every component that may exist).
     template <class C>
-    void add(C& component) {
+    void add(C& component, std::size_t position) {
         ComponentBase& base = component;
         base.registry_ = this;
         base.needs_ = Needs<C>::table;
         base.name_ = typeName<C>();
-        if constexpr (isConditional<C>) base.conditional_ = &component;
         base.asyncInit_ = hasAsyncInit<C>;
         base.asyncStart_ = hasAsyncStart<C>;
         components_.push_back(&base);
+        positions_.push_back(position);
+    }
+    // The most components the App can have; reserved up front.
+    void reserve(std::size_t count) {
+        components_.reserve(count);
+        positions_.reserve(count);
+        capacity_ = count;
+    }
+
+    // Called by init() once the components added so far are initialized: builds and adds the rest.
+    void setLateStage(void (*build)(void*), void* context) noexcept {
+        lateStage_ = build;
+        lateContext_ = context;
     }
 
     // Only types some entry refers to get bindings; App::getComponent<T>() builds its own.
     void bind(TypeId id, Binding binding) { bindings_[id].push_back(binding); }
 
-    // Set only when some component is async. ordered(k, m): the k-th component in init order
-    // waits for the m-th (m < k).
+    // Set only when some component is async. ordered(k, m): the component at position k waits
+    // for the one at position m (m < k), positions as given to add().
     void setOrdering(bool (*ordered)(std::size_t, std::size_t)) noexcept { ordered_ = ordered; }
     void disableAsync() {
         if (state_ != State::building) throw Error("keel: disableAsyncForDebugging() must be called before init()");
@@ -61,8 +74,8 @@ public:
 
     bool initCalled() const noexcept { return state_ != State::building; }
 
-    // Several bindings exist only for keel::Alternative<>s. user is empty for the composition root,
-    // which, unlike a component, can meet a required dependency on a disabled keel::Conditional.
+    // user is empty for the composition root. Only built components are bound, so a choice's
+    // options that weren't picked aren't found.
     const Binding* resolve(TypeId id, std::string_view dependency, std::string_view user, bool required) const {
         return resolve(findAll(id), dependency, user, required);
     }
@@ -77,10 +90,6 @@ public:
 
     std::span<const Timing> timings() const noexcept { return timings_; }
 
-    bool disabled(std::size_t position) const noexcept {
-        return components_[position]->state_ == ComponentBase::State::disabled;
-    }
-
 private:
     // stopped vs initialized: same component states, but a stopped app can't be started again.
     // initializing and starting: while init() or start() runs (a lookup may come from a hook).
@@ -89,16 +98,19 @@ private:
     class Schedule;
 
     [[noreturn]] void resolveFailed(std::span<const Binding> bindings, std::string_view dependency,
-                                    std::string_view user, bool alternatives, bool undecided,
-                                    std::size_t enabledCount) const;
+                                    std::string_view user) const;
 
-    // Throws after every thread has finished; the caller rolls back.
-    void runPhase(Phase phase);
+    // From the component at index begin on. Throws after every thread has finished; the caller rolls back.
+    void runPhase(Phase phase, std::size_t begin);
     void runOne(Phase phase, std::size_t i);
     bool runsAsync(Phase phase, std::size_t i) const noexcept;
+    bool ordered(std::size_t k, std::size_t m) const noexcept { return ordered_(positions_[k], positions_[m]); }
 
     bool (*ordered_)(std::size_t, std::size_t) = nullptr;  // null: no component is async
     bool async_ = true;      // App::disableAsyncForDebugging()
+    void (*lateStage_)(void*) = nullptr;  // null: every component is added before init()
+    void* lateContext_ = nullptr;
+    std::size_t capacity_ = 0;
 
     void stopAll() noexcept;
     void deinitAll() noexcept;
@@ -131,6 +143,7 @@ private:
 
     // Built by the App's constructor, then only read (also by several threads at once).
     std::vector<ComponentBase*> components_;  // in init order
+    std::vector<std::size_t> positions_;      // of each, in the App's init order
     std::unordered_map<TypeId, std::vector<Binding>> bindings_;  // each in init order
 
     std::mutex timingsMutex_;
@@ -153,10 +166,6 @@ inline void ComponentBase::checkCanUse(std::string_view accessor, std::string_vi
     if (state_ == State::deinitialized) {
         throw Error(concat({"keel: ", name_, " used ", dependency, " after its deinit()"}));
     }
-    if (state_ == State::disabled) {
-        throw Error(concat({"keel: ", name_, " used ", dependency, ", but ", name_,
-                            " is disabled (its enabled() returned false)"}));
-    }
 }
 
 inline void* ComponentBase::lookup(TypeId id, std::string_view dependency, bool required) const {
@@ -170,12 +179,7 @@ inline const std::vector<Binding>& ComponentBase::lookupAll(TypeId id, std::stri
     return registry_->findAll(id);
 }
 
-inline void* ComponentBase::useIfEnabled(const Binding& b, std::string_view dependency) const {
-    if (b.owner->state_ == State::disabled) return nullptr;
-    return use(b, dependency);
-}
-
-// The dependencies are initialized or disabled by now, async too (see Registry::Schedule).
+// The dependencies are initialized by now, async too (see Registry::Schedule).
 inline void ComponentBase::checkDependencies() const {
     for (const Need& need : needs_) lookup(need.id, need.name(), need.use == Use::required);
 }
@@ -191,54 +195,21 @@ inline void* ComponentBase::use(const Binding& b, std::string_view dependency) c
 
 inline const Binding* Registry::resolve(std::span<const Binding> bindings, std::string_view dependency,
                                         std::string_view user, bool required) const {
-    bool alternatives = !bindings.empty();  // every binding is an alternative
-    bool undecided = false;                 // a binding whose enabled() wasn't asked yet
-    const Binding* enabled = nullptr;       // the last one
-    std::size_t enabledCount = 0;
-    for (const Binding& b : bindings) {
-        const ComponentBase::State state = b.owner->state_;
-        alternatives = alternatives && b.alternative;
-        undecided = undecided || state == ComponentBase::State::created;
-        if (state == ComponentBase::State::disabled) continue;
-        enabled = &b;
-        ++enabledCount;
-    }
-    const bool chosen = !(alternatives && (state_ == State::building || undecided));
-    if (chosen && enabledCount <= 1 && (enabled != nullptr || !required)) return enabled;
-    resolveFailed(bindings, dependency, user, alternatives, undecided, enabledCount);
+    if (bindings.size() == 1) return &bindings.front();
+    if (bindings.empty() && !required) return nullptr;
+    resolveFailed(bindings, dependency, user);
 }
 
-// Builds the names only here, so that a lookup that succeeds doesn't allocate.
+// Checked at compile time; reached only by the composition root, which may look up a
+// component of a choice's option that wasn't picked.
 inline void Registry::resolveFailed(std::span<const Binding> bindings, std::string_view dependency,
-                                    std::string_view user, bool alternatives, bool undecided,
-                                    std::size_t enabledCount) const {
-    const auto names = [&](bool enabledOnly) {
-        std::string out;
-        for (const Binding& b : bindings) {
-            if (enabledOnly && b.owner->state_ == ComponentBase::State::disabled) continue;
-            out += concat({out.empty() ? "" : ", ", b.owner->name_});
-        }
-        return out;
-    };
+                                    std::string_view user) const {
     const std::string who = user.empty() ? concat({"keel: getComponent<", dependency, ">()"})
                                          : concat({"keel: ", user, " uses ", dependency});
-    if (alternatives && state_ == State::building) {
-        throw Error(concat({who, ": init() chooses among its alternatives (", names(false), "); call it after init()"}));
-    }
-    if (alternatives && undecided && state_ == State::initializing) {
-        throw Error(concat({who, ": init() hasn't chosen among its alternatives yet (", names(false), ")"}));
-    }
-    if (alternatives && undecided) {
-        throw Error(concat({who, ": init() failed before choosing among its alternatives (", names(false), ")"}));
-    }
-    if (enabledCount > 1) {
-        throw Error(concat({who, ": several of its alternatives are enabled (only one may be): ", names(true)}));
-    }
     if (bindings.empty()) throw Error(concat({who, ", which is not part of the application"}));
-    if (alternatives) throw Error(concat({who, ": none of its alternatives (", names(false), ") is enabled"}));
-    const std::string_view provider = bindings.front().owner->name_;
-    throw Error(concat({who, ": ", provider == dependency ? "" : "its provider ", provider,
-                        " is disabled (its enabled() returned false)"}));
+    std::string names;
+    for (const Binding& b : bindings) names += concat({names.empty() ? "" : ", ", b.owner->name_});
+    throw Error(concat({who, ": several providers are built: ", names}));
 }
 
 }  // namespace detail

@@ -148,23 +148,25 @@ TEST(after_all_without_a_provider_is_ignored) {
 
 namespace {
 
-// Alternatives: configuration chooses one at runtime, so After<Sink> comes after each.
-template <char Name, bool on>
-class AlternativeSink : public Part<Name>, public keel::Alternative<Sink>, public Sink, public keel::Conditional {
-    bool enabled() const override { return on; }
-};
+// A choice: which sink exists is known in init(), so After<Sink> comes after either.
+template <char Name>
+class OptionSink : public Part<Name>, public keel::Provides<Sink>, public Sink {};
 
-using LocalSink = AlternativeSink<'L', false>;
-using RemoteSink = AlternativeSink<'R', true>;
+using LocalSink = OptionSink<'L'>;
+using RemoteSink = OptionSink<'R'>;
+
+struct SinkChoice : keel::Choice<LocalSink, RemoteSink> {
+    static Pick choose() { return pick<RemoteSink>(); }
+};
 
 }  // namespace
 
-TEST(after_an_interface_with_alternatives_orders_after_each) {
+TEST(after_an_interface_of_options_orders_after_the_one_picked) {
     events.clear();
     {
-        auto app = keel::compose<Flusher, LocalSink, RemoteSink>();
+        auto app = keel::compose<Flusher, SinkChoice>();
+        CHECK(events.empty());  // with a choice, built in init()
         app.init();
     }
-    CHECK((events == std::vector<std::string>{"+L", "+R", "+X", "init R", "init X", "deinit X", "deinit R", "-X",
-                                              "-R", "-L"}));
+    CHECK((events == std::vector<std::string>{"+R", "+X", "init R", "init X", "deinit X", "deinit R", "-X", "-R"}));
 }

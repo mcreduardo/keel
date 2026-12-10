@@ -13,7 +13,7 @@ public:
     using std::logic_error::logic_error;
 };
 
-/// Optional dependency: findComponent<T>() returns it, or nullptr if absent or disabled.
+/// Optional dependency: findComponent<T>() returns it, or nullptr if absent (or in an option not picked).
 template <class T>
 struct Optional {};
 
@@ -25,15 +25,11 @@ struct After {};
 template <class I>
 struct Provides;  // defined in lists.hpp because of physical design limitations
 
-/// Base class: implements I as one of several implementations chosen at runtime.
-template <class I>
-struct Alternative;  // defined in lists.hpp because of physical design limitations
-
 /// Dependency on every provider of the interface I, in init order.
 template <class I>
 struct All {};
 
-/// Base class that runs this component's init() (and enabled()) on a thread of its own.
+/// Base class that runs this component's init() on a thread of its own.
 struct AsyncInit {};
 
 /// Base class that runs this component's start() on a thread of its own.
@@ -43,23 +39,17 @@ struct AsyncStart {};
 template <class... Components>
 struct Bundle {};
 
-// Forward-declared for Conditional's friend declaration.
-namespace detail {
-class Registry;
-}
+/// Listed in App<...>: components built and initialized before any keel::Choice is made.
+template <class... Components>
+struct Boot {};
 
-/// Base class of a component that configuration may turn off by overriding enabled().
-class Conditional {
-protected:
-    virtual bool enabled() const = 0;
+/// The empty option of a keel::Choice: nothing is built.
+struct None {};
 
-    Conditional() = default;
-    Conditional(const Conditional&) = default;
-    Conditional& operator=(const Conditional&) = default;
-    virtual ~Conditional() = default;
-
-private:
-    friend class detail::Registry;
-};
+/// Base class of a decision made once the keel::Boot<...> components are initialized. Exactly one
+/// option (a component, a keel::Bundle<...> or keel::None) is built. The derived class defines
+/// `static Pick choose(const T&...)`, each T a component of keel::Boot<...>.
+template <class... Options>
+struct Choice;  // defined in lists.hpp because of physical design limitations
 
 }  // namespace keel

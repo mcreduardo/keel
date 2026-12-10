@@ -333,16 +333,33 @@ struct Cache {
     virtual std::string_view kind() const = 0;
 };
 bool redisWanted = false;
+bool probeWanted = false;
 
-class Redis : public Logged<>, public keel::AsyncInit, public keel::Alternative<Cache>, public Cache,
-              public keel::Conditional {
-    bool enabled() const override { return redisWanted; }
+// Async in keel::Boot<...> too: the choices wait for it.
+class Settings : public Logged<>, public keel::AsyncInit {
+public:
+    bool redis = false;
+    bool probe = false;
+
+private:
+    void init() override {
+        log("init");
+        redis = redisWanted;
+        probe = probeWanted;
+    }
+};
+
+class Redis : public Logged<>, public keel::AsyncInit, public keel::Provides<Cache>, public Cache {
     std::string_view kind() const override { return "redis"; }
 };
-class Memory : public Logged<>, public keel::AsyncInit, public keel::Alternative<Cache>, public Cache,
-               public keel::Conditional {
-    bool enabled() const override { return !redisWanted; }
+class Memory : public Logged<>, public keel::AsyncInit, public keel::Provides<Cache>, public Cache {
     std::string_view kind() const override { return "memory"; }
+};
+struct CacheChoice : keel::Choice<Redis, Memory> {
+    static Pick choose(const Settings& settings) {
+        journal.add("choose CacheChoice");
+        return settings.redis ? pick<Redis>() : pick<Memory>();
+    }
 };
 class Repository : public Logged<Cache>, public keel::AsyncInit {
 public:
@@ -368,25 +385,19 @@ private:
     }
 };
 class Late : public Logged<keel::After<Menu>>, public keel::AsyncInit {};
-class Draft : public Logged<>, public keel::AsyncInit, public keel::Provides<Plugin>, public Plugin,
-              public keel::Conditional {
-    bool enabled() const override { return false; }
+class Draft : public Logged<>, public keel::AsyncInit, public keel::Provides<Plugin>, public Plugin {};
+struct DraftChoice : keel::Choice<Draft, keel::None> {
+    static Pick choose(const Settings&) { return pick<keel::None>(); }
 };
 
-class Thrower : public Logged<>, public keel::AsyncInit, public keel::Conditional {
-    bool enabled() const override { throw Failure("enabled"); }
-};
 class Fine : public Logged<> {};
+struct ThrowingChoice : keel::Choice<Fine, keel::None> {
+    static Pick choose(const Settings&) { throw Failure("choose"); }
+};
 
-class Probe : public Logged<>, public keel::AsyncInit, public keel::Conditional {
-public:
-    bool on = true;
-
-private:
-    bool enabled() const override {
-        journal.add("enabled Probe");
-        return on;
-    }
+class Probe : public Logged<>, public keel::AsyncInit {};
+struct ProbeChoice : keel::Choice<Probe, keel::None> {
+    static Pick choose(const Settings& settings) { return settings.probe ? pick<Probe>() : pick<keel::None>(); }
 };
 class Watcher : public Logged<keel::Optional<Probe>> {
 public:
@@ -400,16 +411,20 @@ private:
 };
 }  // namespace edges
 
-TEST(async_components_choose_among_alternatives) {
+TEST(async_components_in_boot_and_in_options) {
     inRounds([] {
         for (bool redis : {false, true}) {
             journal.clear();
             edges::redisWanted = redis;
-            auto app = keel::compose<edges::Repository, edges::Redis, edges::Memory>();
+            auto app = keel::compose<keel::Boot<edges::Settings>, edges::Repository, edges::CacheChoice>();
             app.init();
             CHECK(app.getComponent<edges::Repository>().cache == (redis ? "redis" : "memory"));
             CHECK(app.getComponent<edges::Cache>().kind() == (redis ? "redis" : "memory"));
+            CHECK(!onMainThread("init Settings"));
             CHECK(!onMainThread("init Repository"));
+            CHECK(journal.before("init Settings", "choose CacheChoice"));
+            CHECK(journal.before("choose CacheChoice", redis ? "init Redis" : "init Memory"));
+            CHECK(!journal.has(redis ? "init Memory" : "init Redis"));
         }
     });
 }
@@ -429,44 +444,41 @@ TEST(all_and_after_order_async_components) {
     });
 }
 
-TEST(all_leaves_out_a_disabled_async_provider) {
+TEST(all_leaves_out_an_async_provider_not_picked) {
     inRounds([] {
-        auto app = keel::compose<edges::Menu, edges::Spell, edges::Grammar, edges::Draft>();
+        auto app = keel::compose<keel::Boot<edges::Settings>, edges::Menu, edges::Spell, edges::Grammar,
+                                 edges::DraftChoice>();
         app.init();
         CHECK(app.getComponent<edges::Menu>().plugins == 2);
         CHECK(!journal.has("init Draft"));
     });
 }
 
-TEST(enabled_may_throw_on_the_async_thread) {
+TEST(a_throwing_choose_rolls_back_the_async_boot) {
     inRounds([] {
-        auto app = keel::compose<edges::Fine, edges::Thrower>();
+        auto app = keel::compose<keel::Boot<edges::Settings>, edges::ThrowingChoice>();
         std::string error;
         try {
             app.init();
         } catch (const Failure& e) {
             error = e.what();
         }
-        CHECK(error == "enabled");
-        // Fine has no dependency path to Thrower: whether it ran depends on timing, but if it
-        // did, it was rolled back.
-        CHECK(journal.has("init Fine") == journal.has("deinit Fine"));
-        CHECK(!journal.has("init Thrower"));
+        CHECK(error == "choose");
+        CHECK(journal.before("init Settings", "deinit Settings"));
+        CHECK(!journal.has("init Fine"));
     });
 }
 
-TEST(enabled_of_an_async_component_is_asked_on_its_thread) {
+TEST(an_optional_async_option_is_found_only_when_picked) {
     inRounds([] {
         for (bool on : {true, false}) {
             journal.clear();
-            auto app = keel::compose<edges::Watcher, edges::Probe>();
-            app.getComponent<edges::Probe>().on = on;
+            edges::probeWanted = on;
+            auto app = keel::compose<keel::Boot<edges::Settings>, edges::Watcher, edges::ProbeChoice>();
             app.init();
-            CHECK(!onMainThread("enabled Probe"));
             CHECK(journal.has("init Probe") == on);
-            if (on) CHECK(journal.thread("enabled Probe") == journal.thread("init Probe"));
+            if (on) CHECK(!onMainThread("init Probe"));
             CHECK((app.getComponent<edges::Watcher>().probe != nullptr) == on);
-            CHECK(journal.before("enabled Probe", "init Watcher"));
         }
     });
 }
@@ -647,8 +659,9 @@ class Starter : public Logged<Config>, public keel::AsyncStart {
 
 class Child : public Logged<Broken>, public keel::AsyncStart {};
 
-class Off : public Logged<>, public keel::AsyncStart, public keel::Conditional {
-    bool enabled() const override { return false; }
+class Off : public Logged<>, public keel::AsyncStart {};
+struct OffChoice : keel::Choice<Off, keel::None> {
+    static Pick choose() { return pick<keel::None>(); }
 };
 class Spinner : public Logged<>, public keel::AsyncStart {};
 }  // namespace starts
@@ -698,9 +711,9 @@ TEST(a_failed_async_start_stops_and_deinitializes_everything) {
     });
 }
 
-TEST(a_disabled_async_start_component_does_not_start) {
+TEST(an_async_start_option_not_picked_does_not_start) {
     inRounds([] {
-        auto app = keel::compose<starts::Off, starts::Spinner, starts::Config>();
+        auto app = keel::compose<starts::OffChoice, starts::Spinner, starts::Config>();
         app.init();
         app.start();
         CHECK(!journal.has("start Off"));

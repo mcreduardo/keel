@@ -8,6 +8,7 @@
 #include "type_list.hpp"
 #include "type_name.hpp"
 #include "lists.hpp"
+#include "layout.hpp"
 #include "component.hpp"
 #include "component_info.hpp"
 #include "diagnostics.hpp"
@@ -19,6 +20,8 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
+#include <tuple>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,15 +72,21 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>> {
     using Checks = Analysis<Expanded<TypeList<Cs...>, Repeated>>;
     static constexpr bool wellFormed = Checks::wellFormed;
     using Info = typename Checks::Info;
+    // With choices, keel::Boot<...> is built in the constructor, the rest in init(), after the choices.
+    static constexpr bool staged = Info::choiceCount > 0;
 
     static_assert(sizeof(Report<typename Checks::Outcomes>) > 0);
 
 public:
     template <class... Args>
     explicit AppImpl(Args&&... args) {
-        buildAll(typename Info::Sorted{}, args...);  // in dependency order; ~Storage undoes it on a throw
-        addAll(typename Info::Sorted{});
-        forEachReferred([&]<class T>() { bindProviders<T>(std::make_index_sequence<Info::template providerCount<T>>{}); });
+        registry_.reserve(Info::size);
+        // In dependency order; ~Storage undoes it on a throw.
+        buildStage<staged>(typename Info::Sorted{}, args...);
+        if constexpr (staged) {
+            late_ = std::make_unique<LateStageWith<Args...>>(std::forward<Args>(args)...);
+            registry_.setLateStage(&buildLate, this);
+        }
         if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
     }
 
@@ -89,11 +98,11 @@ public:
 
     ~AppImpl() { registry_.deinit(); }
 
-    /// Calls init() on every component in dependency order; rolls back and rethrows on failure.
+    /// Calls init() in dependency order: keel::Boot<...>, the choices, then the rest; rolls back on failure.
     void init() { registry_.init(); }
     /// Runs every component on the calling thread, in init order (to debug, e.g. a race); before init().
     void disableAsyncForDebugging() { registry_.disableAsync(); }
-    /// Calls start() on every enabled component in dependency order; rolls back on failure.
+    /// Calls start() on every built component in dependency order; rolls back on failure.
     void start() { registry_.start(); }
     /// Calls stop() on every started component, in reverse order.
     void stop() noexcept { registry_.stop(); }
@@ -103,31 +112,33 @@ public:
     /// A component, or the one provider of an interface, for the composition root.
     template <class T>
     T& getComponent() {
-        constexpr std::size_t providers = Info::template providerCount<T>;
         constexpr Resolution resolution = resolutionOf<T>();
-        // The root may look up a conditional component (to configure it).
+        // The root may look up a component of an option: it is there if the option was picked.
         using Diagnosis = std::conditional_t<
             resolution == Resolution::broken, typename Info::template RootBroken<T>,
-            std::conditional_t<
-                resolution == Resolution::none, NotInApp<T>,
-                std::conditional_t<resolution == Resolution::mixed, typename Info::template Mixed<T>,
-                                   std::conditional_t<resolution == Resolution::ambiguous,
-                                                      AmbiguousInterface<T, typename Info::template Providers<T>>,
-                                                      Passed>>>>;
+            std::conditional_t<resolution == Resolution::none, NotInApp<T>,
+                               std::conditional_t<resolution == Resolution::ambiguous,
+                                                  AmbiguousInterface<T, typename Info::template Providers<T>>,
+                                                  Passed>>>;
         static_assert(sizeof(Diagnosis) > 0);
         using Provider = FirstOr<typename Info::template Providers<T>, void>;
-        if constexpr ((providers == 1 || Info::template chosenAtRuntime<T>) &&
+        if constexpr ((resolution == Resolution::single || resolution == Resolution::partial) &&
                       implements<Provider, T>()) {  // else an error above
-            // Built here (T may have no bindings), on the stack so the lookup doesn't allocate.
-            // One provider resolves before init() too, even a keel::Conditional: the root may configure it.
-            const auto bindings = bindingsOf<T>(std::make_index_sequence<providers>{});
-            return *static_cast<T*>(registry_.resolve(bindings, typeName<T>(), {}, true)->object);
+            if (T* found = builtProvider<T>(std::make_index_sequence<Info::template providerCount<T>>{})) {
+                return *found;
+            }
+            if (staged && !picked_) {
+                throw Error(concat({"keel: getComponent<", typeName<T>(),
+                                    ">(): built by init(), after the choices; call it after init()"}));
+            }
+            throw Error(concat({"keel: getComponent<", typeName<T>(),
+                                ">(): not part of this run (it is in an option that wasn't picked)"}));
         } else {
             throw Error("keel: unreachable");
         }
     }
 
-    /// Component names in init order, known at compile time.
+    /// Component names in init order, known at compile time (every option included).
     static constexpr std::array<std::string_view, Info::size> initOrder() noexcept {
         return namesOf(typename Info::Sorted{});
     }
@@ -199,12 +210,10 @@ protected:
             }
         } else if constexpr (resolution == Resolution::none) {
             return RunTargetNotComposed<C, F>{};
-        } else if constexpr (resolution == Resolution::mixed) {
-            return RunTargetMistake<typename Info::template Mixed<C>>{};
         } else if constexpr (resolution == Resolution::ambiguous) {
             return RunTargetAmbiguous<C, typename Info::template Providers<C>>{};
-        } else if constexpr (resolution == Resolution::conditional) {
-            return RunTargetConditional<C, FirstOr<typename Info::template Providers<C>, void>>{};
+        } else if constexpr (resolution == Resolution::partial) {
+            return RunTargetNotInEveryRun<C, typename Info::template ChoiceOf<C>>{};
         } else if constexpr (!std::is_invocable_v<F, C&>) {
             return RunTargetNotCallable<F>{};
         } else {
@@ -225,13 +234,95 @@ private:
         }
     }
 
-    template <class... Sorted, class... Args>
-    void buildAll(TypeList<Sorted...>, Args&... args) {
-        (storage_.template slot<Sorted>().build(args...), ...);
+    // Builds, adds and binds keel::Boot<...> (bootOnly), or the rest: what's always there, and
+    // the members of the options picked.
+    template <bool bootOnly, class... Sorted, class... Args>
+    void buildStage(TypeList<Sorted...>, Args&... args) {
+        (buildOne<Sorted, bootOnly>(args...), ...);
+        forEachReferred([&]<class T>() {
+            bindProviders<T, bootOnly>(std::make_index_sequence<Info::template providerCount<T>>{});
+        });
     }
-    template <class... Sorted>
-    void addAll(TypeList<Sorted...>) {
-        (registry_.add(storage_.template get<Sorted>()), ...);
+    template <class C>
+    static constexpr std::size_t positionOf = [] {
+        std::size_t k = 0;
+        while (k < Info::size && Info::order.index[k] != Info::template index<C>) ++k;  // size: on a cycle
+        return k;
+    }();
+    template <class C, bool bootOnly>
+    static constexpr bool inStage = bootOnly ? Info::boot[Info::template index<C>]
+                                             : !staged || !Info::boot[Info::template index<C>];
+    template <class C, bool bootOnly, class... Args>
+    void buildOne(Args&... args) {
+        if constexpr (inStage<C, bootOnly>) {
+            if (!present(Info::template index<C>)) return;
+            Slot<C>& slot = storage_.template slot<C>();
+            slot.build(args...);
+            registry_.add(slot.get(), positionOf<C>);
+        }
+    }
+    // After the choices: in the main list or keel::Boot<...>, or in an option that was picked.
+    bool present(std::size_t i) const noexcept {
+        if (Info::always[i]) return true;
+        for (std::size_t k = 0; k < Info::choiceCount; ++k) {
+            if (((Info::masks[i][k] >> picks_[k]) & 1) != 0) return true;
+        }
+        return false;
+    }
+
+    // The arguments, kept for the components init() builds: lvalues by reference, rvalues by value.
+    struct LateStage {
+        virtual ~LateStage() = default;
+        virtual void build(AppImpl& app) = 0;
+    };
+    template <class... Args>
+    struct LateStageWith final : LateStage {
+        template <class... Forwarded>
+        explicit LateStageWith(Forwarded&&... forwarded) : args(std::forward<Forwarded>(forwarded)...) {}
+        void build(AppImpl& app) override {
+            std::apply([&app](auto&... a) { app.buildRest(a...); }, args);
+        }
+        std::tuple<Args...> args;
+    };
+    static void buildLate(void* self) {
+        AppImpl& app = *static_cast<AppImpl*>(self);
+        app.late_->build(app);
+    }
+    template <class... Args>
+    void buildRest(Args&... args) {
+        if constexpr (Checks::ok) pickEach(std::make_index_sequence<Info::choiceCount>{});
+        picked_ = true;
+        buildStage<false>(typename Info::Sorted{}, args...);
+    }
+    template <std::size_t... Ks>
+    void pickEach(std::index_sequence<Ks...>) {
+        ((picks_[Ks] = pickOf<AtOrVoid<typename Info::Places::Choices, Ks>>(
+              typename ChooseOf<AtOrVoid<typename Info::Places::Choices, Ks>>::Reads{})),
+         ...);
+    }
+    template <class Ch, class... Ts>
+    std::size_t pickOf(TypeList<Ts...>) {
+        return Ch::choose(bootComponent<Ts>()...).index();
+    }
+    template <class T>
+    T& bootComponent() {
+        return storage_.template get<typename Info::template At<Info::template providersInOrder<T>[0]>>();
+    }
+
+    template <class T, std::size_t... Js>
+    T* builtProvider(std::index_sequence<Js...>) {
+        T* found = nullptr;
+        ((found = found != nullptr ? found : builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()),
+         ...);
+        return found;
+    }
+    template <class T, class C>
+    T* builtAs() {
+        if constexpr (implements<C, T>()) {
+            Slot<C>& slot = storage_.template slot<C>();
+            if (slot.built()) return static_cast<T*>(&slot.get());
+        }
+        return nullptr;
     }
 
     // Calls visit.template operator()<T>() once per type a component depends on.
@@ -260,27 +351,19 @@ private:
         }
     }
 
-    template <class T, std::size_t... Js>
-    std::array<Binding, sizeof...(Js)> bindingsOf(std::index_sequence<Js...>) {
-        return {bindingOf<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()...};
-    }
-    template <class T, class C>
-    Binding bindingOf() {
-        C& component = storage_.template get<C>();
-        void* object = nullptr;
-        if constexpr (implements<C, T>()) object = static_cast<void*>(static_cast<T*>(&component));
-        return Binding{&static_cast<ComponentBase&>(component), object, isAlternative<T, C>};
-    }
-
-    // A provider that can't be used as a T is a compile error, and not bound.
-    template <class T, std::size_t... Js>
+    // A provider that can't be used as a T is a compile error, and not bound. Only built ones are.
+    template <class T, bool bootOnly, std::size_t... Js>
     void bindProviders(std::index_sequence<Js...>) {
-        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>(), ...);
+        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>, bootOnly>(), ...);
     }
-    template <class T, class C>
+    template <class T, class C, bool bootOnly>
     void bindProvider() {
-        if constexpr (implements<C, T>()) {
-            registry_.bind(typeId<T>(), bindingOf<T, C>());
+        if constexpr (implements<C, T>() && inStage<C, bootOnly>) {
+            Slot<C>& slot = storage_.template slot<C>();
+            if (!slot.built()) return;
+            C& component = slot.get();
+            registry_.bind(typeId<T>(), Binding{&static_cast<ComponentBase&>(component),
+                                                static_cast<void*>(static_cast<T*>(&component))});
         }
     }
 
@@ -288,7 +371,7 @@ private:
     static constexpr bool anyAsync(TypeList<Sorted...>) noexcept {
         return ((hasAsyncInit<Sorted> || hasAsyncStart<Sorted>) || ...);
     }
-    // The ordering edges by init position: what the async scheduler waits for.
+    // The ordering edges by position in init order: what the async scheduler waits for.
     static bool ordered(std::size_t k, std::size_t m) noexcept {
         return Info::graph[Info::order.index[k]][Info::order.index[m]];
     }
@@ -302,18 +385,27 @@ private:
     template <std::size_t... Ks>
     void dotNodes(std::string& out, const std::vector<std::string>& interfaces, std::index_sequence<Ks...>) const {
         (dotNode<typename Info::template At<Info::order.index[Ks]>>(out, Info::order.index[Ks],
-                                                                    interfaces[Info::order.index[Ks]],
-                                                                    registry_.disabled(Ks)),
+                                                                    interfaces[Info::order.index[Ks]]),
          ...);
     }
     template <class C>
-    static void dotNode(std::string& out, std::size_t i, std::string_view interfaces, bool disabled) {
+    void dotNode(std::string& out, std::size_t i, std::string_view interfaces) const {
         out += concat({"  n", std::to_string(i), " [label=\""});
         appendDotEscaped(out, typeName<C>());
         out += interfaces;
+        if (Info::boot[i]) out += "\\nboot";
+        dotOptionOf(out, i, std::make_index_sequence<Info::choiceCount>{});
         if constexpr (hasAsyncInit<C>) out += "\\nasync init";
         if constexpr (hasAsyncStart<C>) out += "\\nasync start";
-        out += disabled ? "\\n(disabled)\", color=gray, fontcolor=gray];\n" : "\"];\n";
+        const bool notPicked = picked_ && !storage_.template slot<C>().built();
+        out += notPicked ? "\\n(not picked)\", color=gray, fontcolor=gray];\n" : "\"];\n";
+    }
+    template <std::size_t... Ks>
+    static void dotOptionOf([[maybe_unused]] std::string& out, [[maybe_unused]] std::size_t i, std::index_sequence<Ks...>) {
+        ((Info::masks[i][Ks] != 0
+              ? (void)(out += "\\noption of ", appendDotEscaped(out, typeName<AtOrVoid<typename Info::Places::Choices, Ks>>()))
+              : (void)0),
+         ...);
     }
     template <class T, std::size_t... Js>
     static void dotInterfaces([[maybe_unused]] std::vector<std::string>& interfaces, std::index_sequence<Js...>) {
@@ -324,7 +416,7 @@ private:
         using C = typename Info::template At<i>;
         // A component that provides itself shows nothing.
         if constexpr (!std::is_same_v<C, T> && implements<C, T>()) {
-            interfaces[i] += isAlternative<T, C> ? "\\nalternative " : "\\nprovides ";
+            interfaces[i] += "\\nprovides ";
             appendDotEscaped(interfaces[i], typeName<T>());
         }
     }
@@ -364,7 +456,10 @@ private:
     }
 
     Registry registry_;  // declared first: outlives the components
+    std::unique_ptr<LateStage> late_;  // with choices: builds the rest in init(); outlives what it built
     Storage<typename Info::Sorted> storage_;
+    std::array<std::size_t, Info::choiceCount> picks_{};  // per choice, the option picked
+    bool picked_ = false;
 };
 
 template <class T>
