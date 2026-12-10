@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1729,32 +1730,56 @@ C construct(Args&... args) {
     }
 }
 
-// One object for every Slot: GCC 11 rejects expanding args inside the expansion over the slots.
-template <class... Args>
-struct Arguments {
-    std::tuple<Args&...> refs;
-};
-
+// Room for one C, which may never be constructed (a keel::Choice option that isn't picked).
 template <class C>
-struct Slot {
+class Slot {
+public:
+    Slot() = default;
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    ~Slot() { destroy(); }
+
     template <class... Args>
-    explicit Slot(const Arguments<Args...>& arguments)
-        : component(std::apply([](Args&... args) { return construct<C>(args...); }, arguments.refs)) {}
-    C component;
+    void build(Args&... args) {
+        ::new (static_cast<void*>(bytes_)) C(construct<C>(args...));  // guaranteed elision: no move
+        built_ = true;
+    }
+    void destroy() noexcept {
+        if (!built_) return;
+        built_ = false;
+        get().~C();
+    }
+    bool built() const noexcept { return built_; }
+    C& get() noexcept { return *std::launder(reinterpret_cast<C*>(bytes_)); }
+
+private:
+    alignas(C) unsigned char bytes_[sizeof(C)];
+    bool built_ = false;
 };
 
 template <class List>
 struct Storage;
 template <class... Sorted>
 struct Storage<TypeList<Sorted...>> : Slot<Sorted>... {
-    template <class... Args>
-    explicit Storage(Args&... args) : Storage(Arguments<Args...>{{args...}}) {}
-    template <class... Args>
-    explicit Storage(const Arguments<Args...>& arguments) : Slot<Sorted>(arguments)... {}
+    Storage() = default;
+    // In reverse order, before the slots' own destructors (which then do nothing).
+    ~Storage() { destroyInReverse(static_cast<Slot<Sorted>&>(*this)...); }
 
     template <class T>
+    Slot<T>& slot() noexcept {
+        return static_cast<Slot<T>&>(*this);
+    }
+    template <class T>
     T& get() noexcept {
-        return static_cast<Slot<T>&>(*this).component;
+        return slot<T>().get();
+    }
+
+private:
+    static void destroyInReverse() noexcept {}
+    template <class First, class... Rest>
+    static void destroyInReverse(First& first, Rest&... rest) noexcept {
+        destroyInReverse(rest...);
+        first.destroy();
     }
 };
 
@@ -2083,8 +2108,9 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>> {
 
 public:
     template <class... Args>
-    explicit AppImpl(Args&&... args) : storage_(args...) {
-        addAll(typename Info::Sorted{});  // in dependency order
+    explicit AppImpl(Args&&... args) {
+        buildAll(typename Info::Sorted{}, args...);  // in dependency order; ~Storage undoes it on a throw
+        addAll(typename Info::Sorted{});
         forEachReferred([&]<class T>() { bindProviders<T>(std::make_index_sequence<Info::template providerCount<T>>{}); });
         if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
     }
@@ -2233,6 +2259,10 @@ private:
         }
     }
 
+    template <class... Sorted, class... Args>
+    void buildAll(TypeList<Sorted...>, Args&... args) {
+        (storage_.template slot<Sorted>().build(args...), ...);
+    }
     template <class... Sorted>
     void addAll(TypeList<Sorted...>) {
         (registry_.add(storage_.template get<Sorted>()), ...);

@@ -74,8 +74,9 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>> {
 
 public:
     template <class... Args>
-    explicit AppImpl(Args&&... args) : storage_(args...) {
-        addAll(typename Info::Sorted{});  // in dependency order
+    explicit AppImpl(Args&&... args) {
+        buildAll(typename Info::Sorted{}, args...);  // in dependency order; ~Storage undoes it on a throw
+        addAll(typename Info::Sorted{});
         forEachReferred([&]<class T>() { bindProviders<T>(std::make_index_sequence<Info::template providerCount<T>>{}); });
         if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
     }
@@ -224,6 +225,10 @@ private:
         }
     }
 
+    template <class... Sorted, class... Args>
+    void buildAll(TypeList<Sorted...>, Args&... args) {
+        (storage_.template slot<Sorted>().build(args...), ...);
+    }
     template <class... Sorted>
     void addAll(TypeList<Sorted...>) {
         (registry_.add(storage_.template get<Sorted>()), ...);
