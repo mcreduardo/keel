@@ -12,10 +12,10 @@ class Logger : public keel::Component<Config> {};
 
 class Server : public keel::Component<Config, keel::Provides<Storage>>, public Storage {
 public:
-    void init() override;
+    Server();
 };
 
-void Server::init() {
+Server::Server() {
     getComponent<Storage>();  // the list's mistake: no second error
     getComponent<Logger>();
     findComponent<Config>();

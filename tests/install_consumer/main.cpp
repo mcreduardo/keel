@@ -6,14 +6,10 @@ struct Config : keel::Component<> {
 };
 
 struct Server : keel::Component<Config> {
-    int port = 0;
-    void init() override { port = getComponent<Config>().port; }
+    int port = getComponent<Config>().port;
 };
 
 int main() {
     auto app = keel::compose<Server, Config>();
-    app.init();
-    const int port = app.getComponent<Server>().port;
-    app.deinit();
-    return port == 8080 ? 0 : 1;
+    return app.getComponent<Server>().port == 8080 ? 0 : 1;
 }

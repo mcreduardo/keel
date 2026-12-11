@@ -28,72 +28,50 @@ class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, pu
                     public Storage,
                     public HealthCheck {
 public:
-    DiskStorage() { events.push_back("+DiskStorage"); }
-    ~DiskStorage() override { events.push_back("-DiskStorage"); }
+    DiskStorage() { events.push_back("init DiskStorage"); }
+    ~DiskStorage() override { events.push_back("deinit DiskStorage"); }
 
     std::string describe() const override { return "disk"; }
     bool healthy() const override { return true; }
-
-private:
-    void init() override { events.push_back("init DiskStorage"); }
-    void deinit() noexcept override { events.push_back("deinit DiskStorage"); }
 };
 
 class MemoryStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {
 public:
+    MemoryStorage() { events.push_back("init MemoryStorage"); }
     std::string describe() const override { return "memory"; }
-
-private:
-    void init() override { events.push_back("init MemoryStorage"); }
 };
 
 // Depends on whichever Storage is composed.
 class Service : public keel::Component<Storage> {
 public:
-    Service() { events.push_back("+Service"); }
-    ~Service() override { events.push_back("-Service"); }
+    Service() { events.push_back("init Service, using " + storage_->describe()); }
+    ~Service() override {
+        // Still usable: the provider is destroyed after this component.
+        events.push_back("deinit Service, using " + getComponent<Storage>().describe());
+    }
 
     Storage* storage() const { return storage_; }
     std::string describeNow() const { return getComponent<Storage>().describe(); }
 
 private:
-    void init() override {
-        storage_ = &getComponent<Storage>();
-        events.push_back("init Service, using " + storage_->describe());
-    }
-    void deinit() noexcept override {
-        // Still usable: the provider is deinitialized after this component.
-        events.push_back("deinit Service, using " + getComponent<Storage>().describe());
-    }
-    Storage* storage_ = nullptr;
+    Storage* storage_ = &getComponent<Storage>();
 };
 
 class Monitor : public keel::Component<keel::Optional<HealthCheck>> {
 public:
+    Monitor() { events.push_back("init Monitor"); }
     HealthCheck* check() const { return check_; }
 
 private:
-    void init() override {
-        check_ = findComponent<HealthCheck>();
-        events.push_back("init Monitor");
-    }
-    HealthCheck* check_ = nullptr;
+    HealthCheck* check_ = findComponent<HealthCheck>();
 };
 
 // Runs after every Storage, of which there may be several.
 class Backup : public keel::Component<keel::After<keel::All<Storage>>> {
-    void init() override { events.push_back("init Backup"); }
-    void deinit() noexcept override { events.push_back("deinit Backup"); }
+public:
+    Backup() { events.push_back("init Backup"); }
+    ~Backup() override { events.push_back("deinit Backup"); }
 };
-
-std::string errorOf(const Service& service) {
-    try {
-        service.describeNow();
-    } catch (const keel::Error& e) {
-        return e.what();
-    }
-    return "no error";
-}
 
 }  // namespace
 
@@ -101,47 +79,37 @@ TEST(a_dependency_on_an_interface_gets_its_provider) {
     events.clear();
     {
         auto app = keel::compose<Service, DiskStorage>();  // the provider listed last
-        app.init();
         Storage& viaInterface = app.getComponent<Storage>();
         CHECK(app.getComponent<Service>().storage() == &viaInterface);
         CHECK(&viaInterface == static_cast<Storage*>(&app.getComponent<DiskStorage>()));
-        app.deinit();
     }
-    // The provider is constructed, initialized, deinitialized and destroyed like a
-    // required dependency.
-    CHECK((events == std::vector<std::string>{"+DiskStorage", "+Service", "init DiskStorage",
-                                              "init Service, using disk", "deinit Service, using disk",
-                                              "deinit DiskStorage", "-Service", "-DiskStorage"}));
+    // The provider is constructed and destroyed like a required dependency.
+    CHECK((events == std::vector<std::string>{"init DiskStorage", "init Service, using disk",
+                                              "deinit Service, using disk", "deinit DiskStorage"}));
 }
 
 TEST(the_composition_root_picks_the_implementation) {
     events.clear();
     auto app = keel::compose<Service, MemoryStorage>();
-    app.init();
     CHECK(app.getComponent<Service>().storage()->describe() == "memory");
 }
 
-TEST(the_root_gets_an_interface_subobject_before_init) {
+TEST(the_root_gets_an_interface_subobject) {
     auto app = keel::compose<DiskStorage>();
     HealthCheck& check = app.getComponent<HealthCheck>();
     CHECK(&check == static_cast<HealthCheck*>(&app.getComponent<DiskStorage>()));
     CHECK(static_cast<void*>(&check) != static_cast<void*>(&app.getComponent<DiskStorage>()));
-    CHECK(check.healthy());
-    // After init() too, though no component refers to HealthCheck.
-    app.init();
-    CHECK(&app.getComponent<HealthCheck>() == &check);
+    CHECK(check.healthy());  // though no component refers to HealthCheck
 }
 
 TEST(an_optional_interface_gets_its_provider_or_nullptr) {
     {
         auto app = keel::compose<Monitor, DiskStorage>();
-        app.init();
         CHECK(app.getComponent<Monitor>().check() == &app.getComponent<HealthCheck>());
         CHECK(app.getComponent<Monitor>().check() == static_cast<HealthCheck*>(&app.getComponent<DiskStorage>()));
     }
     {
         auto app = keel::compose<Monitor, MemoryStorage>();  // provides Storage, not HealthCheck
-        app.init();
         CHECK(app.getComponent<Monitor>().check() == nullptr);
     }
 }
@@ -150,31 +118,26 @@ TEST(after_all_of_an_interface_follows_every_provider) {
     events.clear();
     {
         auto app = keel::compose<Backup, MemoryStorage, DiskStorage>();
-        app.init();
-        app.deinit();
     }
-    // Backup is constructed and initialized after both providers, and deinitialized and
-    // destroyed before them.
-    CHECK((events == std::vector<std::string>{"+DiskStorage", "init MemoryStorage", "init DiskStorage",
-                                              "init Backup", "deinit Backup", "deinit DiskStorage",
-                                              "-DiskStorage"}));
+    // Backup is constructed after both providers, and destroyed before them.
+    CHECK((events == std::vector<std::string>{"init MemoryStorage", "init DiskStorage", "init Backup",
+                                              "deinit Backup", "deinit DiskStorage"}));
 }
 
 TEST(several_providers_are_fine_when_nothing_needs_just_one) {
     auto app = keel::compose<MemoryStorage, DiskStorage>();
-    app.init();
     CHECK(app.getComponent<MemoryStorage>().describe() == "memory");
     CHECK(app.getComponent<DiskStorage>().describe() == "disk");
 }
 
-TEST(a_lookup_through_an_interface_checks_the_lifecycle) {
+TEST(a_lookup_through_an_interface_works_while_started_and_after_stop) {
     auto app = keel::compose<Service, DiskStorage>();
     const Service& service = app.getComponent<Service>();
-    CHECK(errorOf(service).find("Storage before init()") != std::string::npos);
-    app.init();
     CHECK(service.describeNow() == "disk");
-    app.deinit();
-    CHECK(errorOf(service).find("Storage after its deinit()") != std::string::npos);
+    app.start();
+    CHECK(service.describeNow() == "disk");
+    app.stop();
+    CHECK(service.describeNow() == "disk");
 }
 
 // ---------------------------------------------------------------------------
@@ -227,11 +190,10 @@ public:
 
 class Scheduler : public keel::Component<Clock, keel::Optional<HealthCheck>> {
 public:
-    int now() const { return clock_->now(); }
+    int now() const { return clock_.now(); }
 
 private:
-    void init() override { clock_ = &getComponent<Clock>(); }
-    const Clock* clock_ = nullptr;
+    const Clock& clock_ = getComponent<Clock>();
 };
 
 }  // namespace
@@ -239,13 +201,11 @@ private:
 TEST(a_component_that_provides_itself_can_be_replaced_by_a_subclass) {
     {
         auto app = keel::compose<Scheduler, Clock>();
-        app.init();
         CHECK(app.getComponent<Scheduler>().now() == 1000);
         CHECK(&app.getComponent<Clock>() == &app.getComponent<Clock>());
     }
     {
         auto app = keel::compose<Scheduler, FakeClock>();
-        app.init();
         CHECK(app.getComponent<Scheduler>().now() == 1);
         CHECK(&app.getComponent<Clock>() == &app.getComponent<FakeClock>());
     }
@@ -331,13 +291,11 @@ static_assert(validApp<LargeApp>);
 
 TEST(a_large_app_composes) {
     LargeApp app;
-    app.init();
     // Every part, in dependency order: Part<N> comes after Part<N-1>.
     std::vector<int> expected;
     for (int n = 0; n < appSize; ++n) expected.push_back(n);
     CHECK(app.getComponent<Census>().numbers() == expected);
-    app.deinit();
-    CHECK(app.timings().size() == 2 * (appSize + 1));  // init and deinit of each component
+    CHECK(app.timings().size() == appSize + 1);  // the constructor of each component
 }
 
 TEST(a_large_app_draws_its_graph) {

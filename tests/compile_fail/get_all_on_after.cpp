@@ -6,7 +6,8 @@ struct Storage {
 };
 
 class Backup : public keel::Component<keel::After<Storage>> {
-    void init() override { getAll<Storage>(); }
+public:
+    Backup() { getAll<Storage>(); }
 };
 
 int main() {}

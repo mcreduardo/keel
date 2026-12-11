@@ -19,8 +19,8 @@
 #include "lifecycle.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
-#include <memory>
 #include <tuple>
 #include <span>
 #include <string>
@@ -72,22 +72,21 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>> {
     using Checks = Analysis<Expanded<TypeList<Cs...>, Repeated>>;
     static constexpr bool wellFormed = Checks::wellFormed;
     using Info = typename Checks::Info;
-    // With choices, keel::Boot<...> is built in the constructor, the rest in init(), after the choices.
+    // With choices, keel::Boot<...> is constructed first, then the choices are made, then the rest.
     static constexpr bool staged = Info::choiceCount > 0;
 
     static_assert(sizeof(Report<typename Checks::Outcomes>) > 0);
 
 public:
+    /// Constructs every component in dependency order; on a throw, destroys those constructed.
     template <class... Args>
     explicit AppImpl(Args&&... args) {
-        registry_.reserve(Info::size);
-        // In dependency order; ~Storage undoes it on a throw.
-        buildStage<staged>(typename Info::Sorted{}, args...);
-        if constexpr (staged) {
-            late_ = std::make_unique<LateStageWith<Args...>>(std::forward<Args>(args)...);
-            registry_.setLateStage(&buildLate, this);
-        }
-        if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
+        constructAll(true, args...);
+    }
+    /// The same, with every component on the calling thread, in init order (to debug, e.g. a race).
+    template <class... Args>
+    explicit AppImpl(DisableAsync, Args&&... args) {
+        constructAll(false, args...);
     }
 
     // Without the deleted move, the constructor template would be picked for a move.
@@ -96,18 +95,16 @@ public:
     AppImpl& operator=(const AppImpl&) = delete;
     AppImpl& operator=(AppImpl&&) = delete;
 
-    ~AppImpl() { registry_.deinit(); }
+    /// Stops if started, then destroys the components in reverse order.
+    ~AppImpl() {
+        registry_.stop();
+        destroyAll();
+    }
 
-    /// Calls init() in dependency order: keel::Boot<...>, the choices, then the rest; rolls back on failure.
-    void init() { registry_.init(); }
-    /// Runs every component on the calling thread, in init order (to debug, e.g. a race); before init().
-    void disableAsyncForDebugging() { registry_.disableAsync(); }
-    /// Calls start() on every built component in dependency order; rolls back on failure.
+    /// Calls start() on every component in dependency order; on a throw, stops those started.
     void start() { registry_.start(); }
-    /// Calls stop() on every started component, in reverse order.
+    /// Calls stop() on every started component, in reverse order; idempotent.
     void stop() noexcept { registry_.stop(); }
-    /// Stops if started, then calls deinit() on every component in reverse order; idempotent.
-    void deinit() noexcept { registry_.deinit(); }
 
     /// A component, or the one provider of an interface, for the composition root.
     template <class T>
@@ -127,10 +124,6 @@ public:
             if (T* found = builtProvider<T>(std::make_index_sequence<Info::template providerCount<T>>{})) {
                 return *found;
             }
-            if (staged && !picked_) {
-                throw Error(concat({"keel: getComponent<", typeName<T>(),
-                                    ">(): built by init(), after the choices; call it after init()"}));
-            }
             throw Error(concat({"keel: getComponent<", typeName<T>(),
                                 ">(): not part of this run (it is in an option that wasn't picked)"}));
         } else {
@@ -143,7 +136,7 @@ public:
         return namesOf(typename Info::Sorted{});
     }
 
-    /// How long each lifecycle call took, in the order the calls finished.
+    /// How long each lifecycle step took (constructor, start, stop, destructor), in the order they finished.
     std::span<const Timing> timings() const noexcept { return registry_.timings(); }
 
     /// The dependency graph in Graphviz DOT format.
@@ -162,10 +155,9 @@ protected:
     template <class Self, class Fn>
     static decltype(auto) runWith(Self& self, Fn&& fn) {
         Registry& registry = static_cast<AppImpl&>(self).registry_;
-        registry.init();
         struct Shutdown {
             Registry& registry;
-            ~Shutdown() { registry.deinit(); }  // stops first
+            ~Shutdown() { registry.stop(); }
         } shutdown{registry};
         return call(self, registry, std::forward<Fn>(fn));
     }
@@ -234,32 +226,98 @@ private:
         }
     }
 
-    // Builds, adds and binds keel::Boot<...> (bootOnly), or the rest: what's always there, and
-    // the members of the options picked.
-    template <bool bootOnly, class... Sorted, class... Args>
-    void buildStage(TypeList<Sorted...>, Args&... args) {
-        (buildOne<Sorted, bootOnly>(args...), ...);
-        forEachReferred([&]<class T>() {
-            bindProviders<T, bootOnly>(std::make_index_sequence<Info::template providerCount<T>>{});
+    template <class... Args>
+    void constructAll(bool async, Args&... args) {
+        registry_.reserve(Info::size);
+        if (!async) registry_.disableAsync();
+        if constexpr (anyAsync(typename Info::Sorted{})) registry_.setOrdering(&ordered);
+        forEachReferred([this]<class T>() {
+            this->template bindProviders<T>(std::make_index_sequence<Info::template providerCount<T>>{});
         });
-    }
-    template <class C>
-    static constexpr std::size_t positionOf = [] {
-        std::size_t k = 0;
-        while (k < Info::size && Info::order.index[k] != Info::template index<C>) ++k;  // size: on a cycle
-        return k;
-    }();
-    template <class C, bool bootOnly>
-    static constexpr bool inStage = bootOnly ? Info::boot[Info::template index<C>]
-                                             : !staged || !Info::boot[Info::template index<C>];
-    template <class C, bool bootOnly, class... Args>
-    void buildOne(Args&... args) {
-        if constexpr (inStage<C, bootOnly>) {
-            if (!present(Info::template index<C>)) return;
-            Slot<C>& slot = storage_.template slot<C>();
-            slot.build(args...);
-            registry_.add(slot.get(), positionOf<C>);
+        Arguments<Args...> arguments{{args...}};
+        try {
+            constructStage(staged, constructors<Args...>.data(), &arguments);  // keel::Boot<...>, or everything
+            if constexpr (staged) {
+                if constexpr (Checks::ok) pickEach(std::make_index_sequence<Info::choiceCount>{});
+                constructStage(false, constructors<Args...>.data(), &arguments);
+            }
+        } catch (...) {
+            destroyAll();
+            throw;
         }
+        registry_.constructed();
+    }
+
+    // The constructor's arguments, for every component constructible from them.
+    template <class... Args>
+    struct Arguments {
+        std::tuple<Args&...> args;
+    };
+    using Constructor = void (*)(AppImpl&, void* arguments);
+    template <class C, class... Args>
+    static void constructAt(AppImpl& app, void* arguments) {
+        std::apply([&app](auto&... a) { app.constructOne<C>(a...); }, static_cast<Arguments<Args...>*>(arguments)->args);
+    }
+    template <class... Args, class... Sorted>
+    static constexpr std::array<Constructor, sizeof...(Sorted)> constructorsOf(TypeList<Sorted...>) noexcept {
+        return {&constructAt<Sorted, Args...>...};
+    }
+    template <class... Args>
+    static constexpr std::array<Constructor, Info::size> constructors = constructorsOf<Args...>(typename Info::Sorted{});
+
+    template <class C, class... Args>
+    void constructOne(Args&... args) {
+        constexpr std::string_view name = typeName<C>();
+        registry_.checkNeeds(Needs<C>::table, name);
+        Slot<C>& slot = storage_.template slot<C>();
+        const Joining self{&registry_, name, hasAsyncStart<C>};
+        const auto begin = std::chrono::steady_clock::now();
+        joining = &self;
+        try {
+            slot.build(args...);
+        } catch (...) {
+            joining = nullptr;
+            registry_.record(Phase::init, name, begin, true);
+            throw;  // unchanged
+        }
+        joining = nullptr;
+        registry_.record(Phase::init, name, begin, false);
+        registry_.add(slot.get(), positionOf<C>);
+    }
+
+    // The components of one stage: keel::Boot<...> (bootOnly), or the rest: what's always there,
+    // and the members of the options picked.
+    class Stage final : public Steps {
+    public:
+        Stage(AppImpl& app, bool bootOnly, const Constructor* constructors, void* arguments)
+            : app_(app), constructors_(constructors), arguments_(arguments) {
+            positions_.reserve(Info::size);
+            for (std::size_t k = 0; k < Info::size; ++k) {
+                if (app.inStage(k, bootOnly)) positions_.push_back(k);
+            }
+        }
+        std::size_t size() const noexcept override { return positions_.size(); }
+        bool async(std::size_t i) const noexcept override { return asyncInitAt[positions_[i]]; }
+        bool waitsFor(std::size_t i, std::size_t j) const noexcept override {
+            return ordered(positions_[i], positions_[j]);
+        }
+        std::string_view name(std::size_t i) const noexcept override { return names[positions_[i]]; }
+        void run(std::size_t i) override { constructors_[positions_[i]](app_, arguments_); }
+
+    private:
+        AppImpl& app_;
+        const Constructor* constructors_;
+        void* arguments_;
+        std::vector<std::size_t> positions_;
+    };
+    void constructStage(bool bootOnly, const Constructor* constructors, void* arguments) {
+        Stage stage(*this, bootOnly, constructors, arguments);
+        registry_.runSteps(Phase::init, stage);
+    }
+    bool inStage(std::size_t k, bool bootOnly) const noexcept {
+        const std::size_t i = indexAt[k];
+        const bool in = bootOnly ? Info::boot[i] : !staged || !Info::boot[i];
+        return in && present(i);
     }
     // After the choices: in the main list or keel::Boot<...>, or in an option that was picked.
     bool present(std::size_t i) const noexcept {
@@ -270,30 +328,45 @@ private:
         return false;
     }
 
-    // The arguments, kept for the components init() builds: lvalues by reference, rvalues by value.
-    struct LateStage {
-        virtual ~LateStage() = default;
-        virtual void build(AppImpl& app) = 0;
-    };
-    template <class... Args>
-    struct LateStageWith final : LateStage {
-        template <class... Forwarded>
-        explicit LateStageWith(Forwarded&&... forwarded) : args(std::forward<Forwarded>(forwarded)...) {}
-        void build(AppImpl& app) override {
-            std::apply([&app](auto&... a) { app.buildRest(a...); }, args);
-        }
-        std::tuple<Args...> args;
-    };
-    static void buildLate(void* self) {
-        AppImpl& app = *static_cast<AppImpl*>(self);
-        app.late_->build(app);
+    // In reverse init order; each one's lookups still find its dependencies.
+    void destroyAll() noexcept {
+        for (std::size_t k = Info::size; k-- > 0;) destroyers[k](*this);
     }
-    template <class... Args>
-    void buildRest(Args&... args) {
-        if constexpr (Checks::ok) pickEach(std::make_index_sequence<Info::choiceCount>{});
-        picked_ = true;
-        buildStage<false>(typename Info::Sorted{}, args...);
+    template <class C>
+    static void destroyAt(AppImpl& app) noexcept {
+        Slot<C>& slot = app.storage_.template slot<C>();
+        if (!slot.built()) return;
+        app.registry_.remove(positionOf<C>);
+        const auto begin = std::chrono::steady_clock::now();
+        slot.destroy();
+        app.registry_.record(Phase::deinit, typeName<C>(), begin, false);
     }
+    template <class... Sorted>
+    static constexpr std::array<void (*)(AppImpl&) noexcept, sizeof...(Sorted)> destroyersOf(TypeList<Sorted...>) noexcept {
+        return {&destroyAt<Sorted>...};
+    }
+    static constexpr std::array<void (*)(AppImpl&) noexcept, Info::size> destroyers =
+        destroyersOf(typename Info::Sorted{});
+
+    // Per position in init order: the component's index in the compose<...> list, and its traits.
+    template <class... Sorted>
+    static constexpr std::array<std::size_t, sizeof...(Sorted)> indicesOf(TypeList<Sorted...>) noexcept {
+        return {Info::template index<Sorted>...};
+    }
+    static constexpr std::array<std::size_t, Info::size> indexAt = indicesOf(typename Info::Sorted{});
+    template <class... Sorted>
+    static constexpr std::array<bool, sizeof...(Sorted)> asyncInitOf(TypeList<Sorted...>) noexcept {
+        return {hasAsyncInit<Sorted>...};
+    }
+    static constexpr std::array<bool, Info::size> asyncInitAt = asyncInitOf(typename Info::Sorted{});
+    static constexpr std::array<std::string_view, Info::size> names = initOrder();
+    template <class C>
+    static constexpr std::size_t positionOf = [] {
+        std::size_t k = 0;
+        while (k < Info::size && indexAt[k] != Info::template index<C>) ++k;
+        return k;
+    }();
+
     template <std::size_t... Ks>
     void pickEach(std::index_sequence<Ks...>) {
         ((picks_[Ks] = pickOf<AtOrVoid<typename Info::Places::Choices, Ks>>(
@@ -351,20 +424,19 @@ private:
         }
     }
 
-    // A provider that can't be used as a T is a compile error, and not bound. Only built ones are.
-    template <class T, bool bootOnly, std::size_t... Js>
+    // A provider that can't be used as a T is a compile error, and not bound. Bound before any
+    // component is constructed; a lookup skips those not built.
+    template <class T, std::size_t... Js>
     void bindProviders(std::index_sequence<Js...>) {
-        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>, bootOnly>(), ...);
+        (bindProvider<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>(), ...);
     }
-    template <class T, class C, bool bootOnly>
+    template <class T, class C>
     void bindProvider() {
-        if constexpr (implements<C, T>() && inStage<C, bootOnly>) {
-            Slot<C>& slot = storage_.template slot<C>();
-            if (!slot.built()) return;
-            C& component = slot.get();
-            registry_.bind(typeId<T>(), Binding{&static_cast<ComponentBase&>(component),
-                                                static_cast<void*>(static_cast<T*>(&component))});
-        }
+        if constexpr (implements<C, T>()) registry_.bind(typeId<T>(), Binding{positionOf<C>, &objectAs<C, T>});
+    }
+    template <class C, class T>
+    static void* objectAs(ComponentBase& c) noexcept {
+        return static_cast<void*>(static_cast<T*>(static_cast<C*>(&c)));
     }
 
     template <class... Sorted>
@@ -372,9 +444,7 @@ private:
         return ((hasAsyncInit<Sorted> || hasAsyncStart<Sorted>) || ...);
     }
     // The ordering edges by position in init order: what the async scheduler waits for.
-    static bool ordered(std::size_t k, std::size_t m) noexcept {
-        return Info::graph[Info::order.index[k]][Info::order.index[m]];
-    }
+    static bool ordered(std::size_t k, std::size_t m) noexcept { return Info::graph[indexAt[k]][indexAt[m]]; }
 
     template <class... Sorted>
     static constexpr std::array<std::string_view, sizeof...(Sorted)> namesOf(TypeList<Sorted...>) noexcept {
@@ -397,7 +467,7 @@ private:
         dotOptionOf(out, i, std::make_index_sequence<Info::choiceCount>{});
         if constexpr (hasAsyncInit<C>) out += "\\nasync init";
         if constexpr (hasAsyncStart<C>) out += "\\nasync start";
-        const bool notPicked = picked_ && !storage_.template slot<C>().built();
+        const bool notPicked = !storage_.template slot<C>().built();
         out += notPicked ? "\\n(not picked)\", color=gray, fontcolor=gray];\n" : "\"];\n";
     }
     template <std::size_t... Ks>
@@ -456,10 +526,8 @@ private:
     }
 
     Registry registry_;  // declared first: outlives the components
-    std::unique_ptr<LateStage> late_;  // with choices: builds the rest in init(); outlives what it built
     Storage<typename Info::Sorted> storage_;
     std::array<std::size_t, Info::choiceCount> picks_{};  // per choice, the option picked
-    bool picked_ = false;
 };
 
 template <class T>
@@ -487,7 +555,7 @@ class App : public detail::AppImpl<detail::ExpandBundles<Components...>> {
 public:
     using Base::Base;
 
-    /// Runs init(), start(), fn, stop() and deinit(); returns what fn returns.
+    /// Runs start(), fn and stop(); returns what fn returns. The destructor destroys the components.
     template <class Fn>
     decltype(auto) run(Fn&& fn) {
         return Base::runWith(*this, std::forward<Fn>(fn));
@@ -503,7 +571,7 @@ public:
     }
 };
 
-/// Constructs a keel::App; components constructible from args receive them.
+/// Constructs a keel::App (every component); components constructible from args receive them.
 template <class... Components, class... Args>
 App<Components...> compose(Args&&... args) {
     return App<Components...>(std::forward<Args>(args)...);
@@ -517,7 +585,7 @@ inline constexpr bool isValid = detail::Analysis<detail::ExpandBundles<Component
 template <class... Components>
 inline constexpr bool requireValid = sizeof(App<Components...>) > 0;
 
-/// Constructs AppType from args and runs it; returns fn's result by value.
+/// Constructs AppType from args, runs it and destroys it; returns fn's result by value.
 template <class AppType, class Fn, class... Args>
 auto run(Fn&& fn, Args&&... args) {
     return detail::runApp<AppType>(std::forward<Fn>(fn), std::forward<Args>(args)...);

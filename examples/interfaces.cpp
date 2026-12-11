@@ -77,8 +77,10 @@ public:
 // with nothing to report health about is a composition mistake), and on any plugins.
 class Service : public keel::Component<Storage, Clock, keel::All<HealthCheck>, keel::Optional<keel::All<Plugin>>> {
 public:
+    Service() { std::printf("  service: using %s storage\n", storage_.describe().c_str()); }
+
     void handle() {
-        storage_->put("answer@" + std::to_string(clock_->now()), "42");
+        storage_.put("answer@" + std::to_string(clock_.now()), "42");
         for (const HealthCheck* check : checks_) {
             std::printf("  health %-8s %s\n", check->name().c_str(), check->healthy() ? "ok" : "FAIL");
         }
@@ -86,18 +88,10 @@ public:
     }
 
 private:
-    void init() override {
-        storage_ = &getComponent<Storage>();
-        clock_ = &getComponent<Clock>();
-        checks_ = getAll<HealthCheck>();  // never empty
-        plugins_ = getAll<Plugin>();      // possibly empty
-        std::printf("  service: using %s storage\n", storage_->describe().c_str());
-    }
-
-    Storage* storage_ = nullptr;
-    const Clock* clock_ = nullptr;
-    std::vector<HealthCheck*> checks_;
-    std::vector<Plugin*> plugins_;
+    Storage& storage_ = getComponent<Storage>();
+    const Clock& clock_ = getComponent<Clock>();
+    std::vector<HealthCheck*> checks_ = getAll<HealthCheck>();  // never empty
+    std::vector<Plugin*> plugins_ = getAll<Plugin>();           // possibly empty
 };
 
 // The build variant is chosen in the composition root, not inside the components.
@@ -130,7 +124,6 @@ int main() try {
     std::printf("== production\n");
     {
         auto app = keel::compose<Service, SelectedStorage, Network, Compression, Clock>();
-        app.init();
         app.getComponent<Service>().handle();
         std::printf("  root sees %s storage\n", app.getComponent<Storage>().describe().c_str());  // by interface
     }
@@ -139,7 +132,6 @@ int main() try {
     {
         // Without FakeHealth this doesn't compile: Service needs at least one HealthCheck.
         auto app = keel::compose<Service, FakeStorage, FakeHealth, FakeClock>();
-        app.init();
         app.getComponent<Service>().handle();
         std::printf("  fake recorded: %s\n", app.getComponent<FakeStorage>().lastKey.c_str());
     }

@@ -22,16 +22,19 @@ enum class Throws { never, inInit, inStart };
 
 template <char Name, Throws throws = Throws::never, class... Deps>
 class Part : public keel::Component<Deps...> {
-    void init() override {
+public:
+    Part() {
         trace.push_back(std::string("init ") + Name);
         if (throws == Throws::inInit) throw Failure(std::string("init ") + Name);
     }
+    ~Part() override { trace.push_back(std::string("deinit ") + Name); }
+
+private:
     void start() override {
         trace.push_back(std::string("start ") + Name);
         if (throws == Throws::inStart) throw Failure(std::string("start ") + Name);
     }
     void stop() noexcept override { trace.push_back(std::string("stop ") + Name); }
-    void deinit() noexcept override { trace.push_back(std::string("deinit ") + Name); }
 };
 
 using A = Part<'A'>;
@@ -46,63 +49,45 @@ static_assert(!std::is_copy_constructible_v<keel::App<A>>);
 static_assert(!std::is_move_constructible_v<keel::App<A>>);
 static_assert(!std::is_move_assignable_v<keel::App<A>>);
 
-TEST(a_failed_init_rolls_back_and_keeps_its_exception) {
+TEST(a_failed_constructor_destroys_the_constructed_ones_and_keeps_its_exception) {
     trace.clear();
-    auto app = keel::compose<A, B, BadInitC>();
     std::string error;
     try {
-        app.init();
+        auto app = keel::compose<A, B, BadInitC>();
     } catch (const Failure& e) {
         error = e.what();
     }
     CHECK(error == "init C");
-    CHECK((trace == std::vector<std::string>{"init A", "init B", "init C", "deinit B", "deinit A"}));
-    app.deinit();  // nothing left to do
-    CHECK(trace.size() == 5);
+    // C's constructor didn't finish, so C's destructor doesn't run.
+    CHECK((trace == Strings{"init A", "init B", "init C", "deinit B", "deinit A"}));
 }
 
-TEST(after_a_failed_init_is_an_error) {
-    auto app = keel::compose<A, B, BadInitC>();
-    CHECK_THROWS(app.init());
-    CHECK_THROWS(app.init());
-}
-
-TEST(deinit_twice_does_nothing_the_second_time) {
+TEST(the_destructor_destroys_in_reverse_order) {
     trace.clear();
-    auto app = keel::compose<A, B>();
-    app.init();
-    app.deinit();
-    app.deinit();
-    CHECK((trace == std::vector<std::string>{"init A", "init B", "deinit B", "deinit A"}));
+    {
+        auto app = keel::compose<B, A>();
+        CHECK((trace == Strings{"init A", "init B"}));
+    }
+    CHECK((trace == Strings{"init A", "init B", "deinit B", "deinit A"}));
 }
 
-static_assert(noexcept(std::declval<keel::App<A>&>().deinit()));
+static_assert(std::is_nothrow_destructible_v<keel::App<A>>);
 static_assert(noexcept(std::declval<keel::App<A>&>().stop()));
 
-TEST(start_follows_every_init_and_stop_runs_in_reverse) {
+TEST(start_follows_every_constructor_and_stop_runs_in_reverse) {
     trace.clear();
-    auto app = keel::compose<B, A>();
-    app.init();
-    app.start();
-    app.stop();
-    app.deinit();
+    {
+        auto app = keel::compose<B, A>();
+        app.start();
+        app.stop();
+    }
     CHECK((trace == Strings{"init A", "init B", "start A", "start B", "stop B", "stop A", "deinit B", "deinit A"}));
 }
 
-TEST(deinit_stops_a_started_app_first) {
-    trace.clear();
-    auto app = keel::compose<A, B>();
-    app.init();
-    app.start();
-    app.deinit();
-    CHECK((trace == Strings{"init A", "init B", "start A", "start B", "stop B", "stop A", "deinit B", "deinit A"}));
-}
-
-TEST(the_destructor_stops_and_deinitializes_a_started_app) {
+TEST(the_destructor_stops_a_started_app_first) {
     trace.clear();
     {
         auto app = keel::compose<A, B>();
-        app.init();
         app.start();
     }
     CHECK((trace == Strings{"init A", "init B", "start A", "start B", "stop B", "stop A", "deinit B", "deinit A"}));
@@ -111,7 +96,6 @@ TEST(the_destructor_stops_and_deinitializes_a_started_app) {
 TEST(stop_twice_does_nothing_the_second_time) {
     trace.clear();
     auto app = keel::compose<A, B>();
-    app.init();
     app.start();
     app.stop();
     app.stop();
@@ -122,58 +106,42 @@ TEST(stop_before_start_does_nothing) {
     trace.clear();
     auto app = keel::compose<A, B>();
     app.stop();
-    app.init();
-    app.stop();
     CHECK((trace == Strings{"init A", "init B"}));
 }
 
-TEST(a_failed_start_stops_and_deinitializes_and_keeps_its_exception) {
+TEST(a_failed_start_stops_the_started_ones_and_keeps_its_exception) {
     trace.clear();
-    auto app = keel::compose<A, B, BadStartC, D>();
-    app.init();
-    std::string error;
-    try {
-        app.start();
-    } catch (const Failure& e) {
-        error = e.what();
+    {
+        auto app = keel::compose<A, B, BadStartC, D>();
+        std::string error;
+        try {
+            app.start();
+        } catch (const Failure& e) {
+            error = e.what();
+        }
+        CHECK(error == "start C");
+        // C's start() failed, so C isn't stopped; the components stay constructed.
+        CHECK((trace == Strings{"init A", "init B", "init C", "init D", "start A", "start B", "start C", "stop B",
+                                "stop A"}));
+        app.stop();  // nothing left to do
+        CHECK(trace.size() == 9);
     }
-    CHECK(error == "start C");
-    // C's start() failed, so C isn't stopped, but its init() succeeded, so it is deinitialized.
     CHECK((trace == Strings{"init A", "init B", "init C", "init D", "start A", "start B", "start C", "stop B",
                             "stop A", "deinit D", "deinit C", "deinit B", "deinit A"}));
-    app.stop();  // nothing left to do
-    app.deinit();
-    CHECK(trace.size() == 13);
 }
 
-TEST(start_requires_a_successful_init_and_runs_once) {
+TEST(start_runs_once) {
     {
         auto app = keel::compose<A, B>();
-        CHECK_THROWS(app.start());  // before init()
-        app.init();
         app.start();
         CHECK_THROWS(app.start());  // twice
         app.stop();
         CHECK_THROWS(app.start());  // after stop()
-        CHECK_THROWS(app.init());
-    }
-    {
-        auto app = keel::compose<A, B, BadInitC>();
-        CHECK_THROWS(app.init());
-        CHECK_THROWS(app.start());  // after a failed init()
     }
     {
         auto app = keel::compose<A, B, BadStartC>();
-        app.init();
         CHECK_THROWS(app.start());
         CHECK_THROWS(app.start());  // after a failed start()
-        CHECK_THROWS(app.init());
-    }
-    {
-        auto app = keel::compose<A, B>();
-        app.init();
-        app.deinit();
-        CHECK_THROWS(app.start());  // after deinit()
     }
 }
 
@@ -192,19 +160,15 @@ std::string startError(App& app) {
 TEST(start_misuse_is_a_keel_error_with_a_message) {
     {
         auto app = keel::compose<A>();
-        CHECK(startError(app) == "keel: start() called before init()");
-        app.init();
         app.start();
         CHECK(startError(app) == "keel: start() can be called only once per App (no restart after stop())");
         app.stop();
         CHECK(startError(app) == "keel: start() can be called only once per App (no restart after stop())");
-        app.deinit();
-        CHECK(startError(app) == "keel: start() called after deinit()");
     }
     {
-        auto app = keel::compose<A, B, BadInitC>();
-        CHECK_THROWS(app.init());
-        CHECK(startError(app) == "keel: start() after a failed init() or start()");
+        auto app = keel::compose<A, B, BadStartC>();
+        CHECK_THROWS(app.start());
+        CHECK(startError(app) == "keel: start() after a failed start()");
     }
 }
 
@@ -220,46 +184,53 @@ public:
 }  // namespace
 
 namespace {
-// Uses its dependency from every hook, and records whether that worked.
+std::vector<int> seen;
+
+// Uses its dependency from a member initializer, the constructor, every hook and the
+// destructor, and records whether that worked.
 class Watcher : public keel::Component<Store> {
 public:
-    std::vector<int> seen;
+    Watcher() { seen.push_back(store_.value()); }
+    ~Watcher() override { seen.push_back(getComponent<Store>().value()); }
 
 private:
-    void init() override { seen.push_back(getComponent<Store>().value()); }
     void start() override { seen.push_back(getComponent<Store>().value()); }
     void stop() noexcept override { seen.push_back(getComponent<Store>().value()); }
-    void deinit() noexcept override { seen.push_back(getComponent<Store>().value()); }
+
+    const Store& store_ = getComponent<Store>();
 };
 }  // namespace
 
-TEST(dependencies_are_reachable_from_every_hook) {
-    auto app = keel::compose<Store, Watcher>();
-    app.init();
-    app.start();
-    app.stop();
-    app.deinit();
-    CHECK((app.getComponent<Watcher>().seen == std::vector<int>{42, 42, 42, 42}));
+TEST(dependencies_are_reachable_from_member_initializers_hooks_and_the_destructor) {
+    seen.clear();
+    {
+        auto app = keel::compose<Store, Watcher>();
+        app.start();
+        app.stop();
+    }
+    CHECK((seen == std::vector<int>{42, 42, 42, 42}));
 }
 
 TEST(dependencies_are_reachable_while_started_and_after_stop) {
     auto app = keel::compose<Store, User>();
-    app.init();
+    CHECK(app.getComponent<User>().read() == 42);
     app.start();
     CHECK(app.getComponent<User>().read() == 42);
     app.stop();
-    CHECK(app.getComponent<User>().read() == 42);  // still initialized
-    app.deinit();
-    CHECK_THROWS(app.getComponent<User>().read());
+    CHECK(app.getComponent<User>().read() == 42);  // still constructed
 }
 
-TEST(dependencies_are_not_reachable_before_init_or_after_deinit) {
-    auto app = keel::compose<Store, User>();
-    CHECK_THROWS(app.getComponent<User>().read());  // before init()
-    app.init();
-    CHECK(app.getComponent<User>().read() == 42);
-    app.deinit();
-    CHECK_THROWS(app.getComponent<User>().read());  // after deinit()
+TEST(a_lookup_from_a_component_an_app_did_not_construct_is_a_keel_error) {
+    User user;
+    CHECK(user.componentName().empty());
+    std::string error;
+    try {
+        user.read();
+    } catch (const keel::Error& e) {
+        error = e.what();
+    }
+    CHECK(error.starts_with("keel: getComponent<"));
+    CHECK(error.ends_with("Store>() called on a component that an App didn't construct"));
 }
 
 namespace {
@@ -279,6 +250,5 @@ using LongChain = decltype(reversedChain(std::make_index_sequence<chainLength>{}
 
 TEST(a_long_chain_listed_backwards_composes) {
     LongChain app;
-    app.init();
-    app.deinit();
+    app.start();
 }

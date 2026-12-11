@@ -10,6 +10,7 @@
 #include "diagnostics.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -24,63 +25,70 @@ namespace detail {
 
 class Registry;
 class ComponentBase;
-struct Need;
 
-// What a lookup finds. Defined before keel::Component<...>, whose getAll<I>() reads it.
+// What a lookup finds: a provider by its position in the App's init order, and how to reach
+// the bound type from it. Defined before keel::Component<...>, whose getAll<I>() reads it.
 struct Binding {
-    ComponentBase* owner;
-    void* object;  // the component, or its interface subobject; cast back to the bound type only
+    std::size_t position;
+    void* (*object)(ComponentBase&);  // the component, or its interface subobject
 };
 
 // Defined in diagnostics.hpp; keel::Component<...>'s constructor instantiates it.
 template <class Base>
 struct ComponentListCheck;
 
+// Set by the App on the thread that constructs a component; ComponentBase() takes it.
+struct Joining {
+    Registry* registry;
+    std::string_view name;
+    bool asyncStart;
+};
+inline thread_local const Joining* joining = nullptr;
+
 class ComponentBase {
 public:
-    ComponentBase() = default;
+    ComponentBase() noexcept {
+        if (joining == nullptr) return;  // not constructed by an App
+        registry_ = joining->registry;
+        name_ = joining->name;
+        asyncStart_ = joining->asyncStart;
+        joining = nullptr;  // for this component only, not for components it constructs
+    }
     ComponentBase(const ComponentBase&) = delete;
     ComponentBase& operator=(const ComponentBase&) = delete;
     virtual ~ComponentBase() = default;
 
-    /// The component's type name, available once it is part of an application.
+    /// The component's type name; empty if it wasn't constructed by an App.
     std::string_view componentName() const noexcept { return name_; }
 
 protected:
-    /// Acquire and configure; runs after the init() of every dependency. May throw.
-    virtual void init() {}
-    /// Begin activity; runs after every component's init(). May throw.
+    /// Begin activity; runs after every component is constructed. May throw.
     virtual void start() {}
-    /// End activity; runs in reverse order.
+    /// End activity; runs in reverse order, before any component is destroyed.
     virtual void stop() noexcept {}
-    /// Release; runs in reverse order, after every stop().
-    virtual void deinit() noexcept {}
 
 private:
     friend class Registry;
     template <class...>
     friend class keel::Component;
 
-    // A stopped component is initialized again.
-    enum class State : unsigned char { created, initialized, started, deinitialized };
+    // A stopped component is ready again.
+    enum class State : unsigned char { constructing, ready, started };
 
     void* lookup(TypeId id, std::string_view dependency, bool required) const;
-    // Every component bound to id, in init order; pass each one to use().
+    // Every component bound to id, in init order; pass each one to use(), which skips those not built.
     const std::vector<Binding>& lookupAll(TypeId id, std::string_view dependency) const;
     void checkCanUse(std::string_view accessor, std::string_view dependency) const;
+    // nullptr if the provider isn't built (an option not picked).
     void* use(const Binding& binding, std::string_view dependency) const;
-    // Before init(): checked at compile time already; this catches a lookup that would still fail.
-    void checkDependencies() const;
 
     Registry* registry_ = nullptr;
-    std::span<const Need> needs_;  // the entries of the keel::Component<...> list that init() checks
     std::string_view name_;
-    bool asyncInit_ = false;
     bool asyncStart_ = false;
 
-    // Written only by the thread running this component's hook; ordered by Registry::Schedule.
+    // Written only by the thread running this component's step; ordered by Registry::Schedule.
     // Atomic so a lookup from a thread the component started itself isn't a data race.
-    std::atomic<State> state_ = State::created;
+    std::atomic<State> state_ = State::constructing;
 };
 
 }  // namespace detail
@@ -113,7 +121,7 @@ public:
     Component() noexcept { static_assert(sizeof(detail::ComponentListCheck<Component>) > 0); }
 
 protected:
-    /// A required dependency, usable from init() on.
+    /// A required dependency, usable from the constructor on (member initializers included).
     template <class T>
     T& getComponent() const {
         if constexpr (baseMarker<T> && checkedAccess<T>) {
@@ -188,9 +196,9 @@ protected:
         constexpr std::string_view name = detail::typeName<I>();
         const std::vector<detail::Binding>& bindings = lookupAll(detail::typeId<I>(), name);
         std::vector<I*> out;
-        out.reserve(bindings.size());  // the one allocation, if any provider exists
+        out.reserve(bindings.size());  // the one allocation, if any provider may exist
         for (const detail::Binding& b : bindings) {
-            out.push_back(static_cast<I*>(use(b, name)));
+            if (void* object = use(b, name)) out.push_back(static_cast<I*>(object));
         }
         return out;
     }

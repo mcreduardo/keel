@@ -1,7 +1,7 @@
 // introspection: what an App can tell you about itself.
 //
 //   App::initOrder()   the init order, a compile-time constant
-//   App::timings()     how long each init/start/stop/deinit call took
+//   App::timings()     how long each constructor, start() and stop() took
 //   App::toDot()       the dependency graph, for Graphviz
 //
 // Build: c++ -std=c++20 -I.. introspection.cpp -o introspection     (Linux: add -pthread)
@@ -24,29 +24,27 @@ struct HealthCheck {
 void work(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 class Config : public keel::Component<> {
-    void init() override { work(5); }
+public:
+    Config() { work(5); }
 };
 
 class Logger : public keel::Component<Config> {
-    void init() override { work(2); }
+public:
+    Logger() { work(2); }
 };
 
 class Database : public keel::Component<Config, Logger>, public keel::Provides<HealthCheck>, public HealthCheck {
 public:
+    Database() { work(30); }             // connect
+    ~Database() override { work(10); }  // disconnect
     bool healthy() const override { return true; }
-
-private:
-    void init() override { work(30); }  // connect
-    void deinit() noexcept override { work(10); }
 };
 
 class Cache : public keel::Component<Logger, keel::Optional<Database>>, public keel::Provides<HealthCheck>,
               public HealthCheck {
 public:
+    Cache() { work(15); }
     bool healthy() const override { return true; }
-
-private:
-    void init() override { work(15); }
 };
 
 class Metrics : public keel::Component<Logger, keel::After<Database>> {};
@@ -67,7 +65,7 @@ int main(int argc, char** argv) try {
     Service app;
 
     if (argc > 1 && std::string_view(argv[1]) == "dot") {
-        std::fputs(app.toDot().c_str(), stdout);  // usable before init(), too
+        std::fputs(app.toDot().c_str(), stdout);  // usable before start(), too
         return 0;
     }
 
@@ -75,13 +73,11 @@ int main(int argc, char** argv) try {
     for (std::string_view name : Service::initOrder()) std::printf(" %.*s", static_cast<int>(name.size()), name.data());
     std::printf("\n");
 
-    app.init();
     app.start();
     app.stop();
-    app.deinit();  // before reading the timings: the destructor's calls can't be seen
 
     // Real measurements (steady_clock): they differ from run to run, and sleep_for may
-    // take longer than asked.
+    // take longer than asked. "init" is the constructor; the destructors ("deinit") run later.
     std::printf("timings:\n");
     for (const keel::Timing& t : app.timings()) {
         const double ms = std::chrono::duration<double, std::milli>(t.duration).count();

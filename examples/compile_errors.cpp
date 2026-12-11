@@ -121,30 +121,35 @@ void mistake() { keel::compose<HealthEndpoint>(); }
 
 #elif KEEL_ERROR == 15  // getComponent<T>() for a T the list doesn't name
 class Server : public keel::Component<Logger> {
-    void init() override { getComponent<Config>(); }
+public:
+    Server() { getComponent<Config>(); }
 };
 
 #elif KEEL_ERROR == 16  // getComponent<T>() for an optional dependency
 class Server : public keel::Component<keel::Optional<Logger>> {
-    void init() override { getComponent<Logger>(); }
+public:
+    Server() { getComponent<Logger>(); }
 };
 
 #elif KEEL_ERROR == 17  // getComponent<T>() for an ordering-only dependency
 class Server : public keel::Component<keel::After<Logger>> {
-    void init() override { getComponent<Logger>(); }
+public:
+    Server() { getComponent<Logger>(); }
 };
 
 #elif KEEL_ERROR == 18  // findComponent<T>() for a required dependency
 class Server : public keel::Component<Logger> {
-    void init() override { findComponent<Logger>(); }
+public:
+    Server() { findComponent<Logger>(); }
 };
 
 #elif KEEL_ERROR == 19  // getAll<I>() on a required I (one provider)
 class Inventory : public keel::Component<Storage> {
-    void init() override { getAll<Storage>(); }
+public:
+    Inventory() { getAll<Storage>(); }
 };
 
-#elif KEEL_ERROR == 20  // stop() and deinit() must be noexcept
+#elif KEEL_ERROR == 20  // stop() must be noexcept
 class Server : public keel::Component<> {
     void stop() override {}
 };

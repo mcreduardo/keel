@@ -44,7 +44,7 @@ keel_example_run(async async 0 "init   Cache      \\(async thread\\).*init   Htt
 keel_example_run(async async.sync 0 "init   Cache      \\(main thread\\).*start  Feed       \\(main thread\\)" --sync)
 
 keel_example(introspection)
-keel_example_run(introspection introspection 0 "init order: Config Logger Database Metrics Cache HealthEndpoint.*deinit Config")
+keel_example_run(introspection introspection 0 "init order: Config Logger Database Metrics Cache HealthEndpoint.*stop   Config")
 keel_example_run(introspection introspection.dot 0 "^digraph keel \\{.*n0 -> n2 \\[style=bold, label=\"HealthCheck\"\\];" dot)
 
 keel_example(bundles)

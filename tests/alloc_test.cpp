@@ -1,4 +1,4 @@
-// Lookups after init() don't allocate: getComponent<T>(), findComponent<T>() (found or
+// Lookups once constructed don't allocate: getComponent<T>(), findComponent<T>() (found or
 // not), through an interface or a choice's option, and App::getComponent<T>(). getAll<I>()
 // returns a vector, so it allocates that, once, and nothing else.
 //
@@ -88,7 +88,7 @@ public:
     void lookUpOne(const Logger* logger, const Cache* cache) const {
         CHECK(&getComponent<Logger>() == logger);
         CHECK(findComponent<Metrics>() == nullptr);  // not composed
-        CHECK(&getComponent<Cache>() == cache);      // the option init() picked
+        CHECK(&getComponent<Cache>() == cache);      // the option picked
     }
     std::size_t checks() const { return getAll<Check>().size(); }
     std::size_t plugins() const { return getAll<Plugin>().size(); }
@@ -106,9 +106,8 @@ public:
 
 using namespace alloc;
 
-TEST(lookups_after_init_do_not_allocate) {
+TEST(lookups_once_constructed_do_not_allocate) {
     auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
-    app.init();
     const Server& server = app.getComponent<Server>();
     const Client& client = app.getComponent<Client>();
     const Logger* logger = &app.getComponent<Logger>();
@@ -126,7 +125,6 @@ TEST(lookups_after_init_do_not_allocate) {
 
 TEST(get_all_allocates_only_its_result) {
     auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
-    app.init();
     const Server& server = app.getComponent<Server>();
     std::size_t found = 0;
     // MSVC's debug standard library also allocates a bookkeeping object for each vector,

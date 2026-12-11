@@ -7,7 +7,8 @@ struct Plugin {
 };
 
 class PluginMenu : public keel::Component<keel::All<keel::Optional<Plugin>>> {
-    void init() override { getAll<Plugin>(); }
+public:
+    PluginMenu() { getAll<Plugin>(); }
 };
 
 static_assert(!keel::isValid<PluginMenu>, "isValid disagrees with compose");

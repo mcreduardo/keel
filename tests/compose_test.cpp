@@ -12,64 +12,55 @@ std::vector<std::string> events;
 
 class Config : public keel::Component<> {
 public:
-    Config() = default;
-    explicit Config(std::string name) : name_(std::move(name)) {}
+    Config() { events.push_back("init Config"); }
+    explicit Config(std::string name) : name_(std::move(name)) { events.push_back("init Config"); }
+    ~Config() override { events.push_back("deinit Config"); }
     const std::string& name() const { return name_; }
 
 private:
-    void init() override { events.push_back("init Config"); }
-    void deinit() noexcept override { events.push_back("deinit Config"); }
     std::string name_ = "default";
 };
 
 class Logger : public keel::Component<Config> {
 public:
+    Logger() : prefix_("[" + getComponent<Config>().name() + "]") { events.push_back("init Logger"); }
+    ~Logger() override { events.push_back("deinit Logger"); }
     const std::string& prefix() const { return prefix_; }
 
 private:
-    void init() override {
-        prefix_ = "[" + getComponent<Config>().name() + "]";
-        events.push_back("init Logger");
-    }
-    void deinit() noexcept override { events.push_back("deinit Logger"); }
     std::string prefix_;
 };
 
 class Server : public keel::Component<Config, Logger> {
 public:
-    const Logger* logger() const { return logger_; }
+    Server() { events.push_back("init Server"); }
+    ~Server() override { events.push_back("deinit Server"); }
+    const Logger* logger() const { return &logger_; }
 
 private:
-    void init() override {
-        logger_ = &getComponent<Logger>();
-        events.push_back("init Server");
-    }
-    void deinit() noexcept override { events.push_back("deinit Server"); }
-    const Logger* logger_ = nullptr;
+    const Logger& logger_ = getComponent<Logger>();
 };
 
 struct BrokenDevice {};
 
 class Device : public keel::Component<Logger> {
-    void init() override { throw BrokenDevice{}; }
-    void deinit() noexcept override { events.push_back("deinit Device"); }
+public:
+    Device() { throw BrokenDevice{}; }
+    ~Device() override { events.push_back("deinit Device"); }
 };
 
 }  // namespace
 
-TEST(init_runs_in_list_order_and_deinit_in_reverse) {
+TEST(construction_runs_in_dependency_order_and_destruction_in_reverse) {
     events.clear();
-    auto app = keel::compose<Config, Logger, Server>();
-    app.init();
-    app.deinit();
+    { auto app = keel::compose<Config, Logger, Server>(); }
     CHECK((events == std::vector<std::string>{"init Config", "init Logger", "init Server", "deinit Server",
                                               "deinit Logger", "deinit Config"}));
 }
 
-TEST(dependencies_are_reachable_from_init) {
+TEST(dependencies_are_reachable_from_the_constructor) {
     events.clear();
     auto app = keel::compose<Config, Logger, Server>(std::string("telemetryd"));
-    app.init();
     CHECK(app.getComponent<Server>().logger() == &app.getComponent<Logger>());
     CHECK(app.getComponent<Logger>().prefix() == "[telemetryd]");
 }
@@ -79,51 +70,40 @@ TEST(arguments_go_to_the_components_that_take_them) {
     CHECK(app.getComponent<Config>().name() == "edge");  // Logger was default-constructed
 }
 
-TEST(the_destructor_deinitializes) {
+TEST(a_throwing_constructor_destroys_the_constructed_ones_and_rethrows_unchanged) {
     events.clear();
-    {
-        auto app = keel::compose<Config, Logger>();
-        app.init();
-    }
-    CHECK((events == std::vector<std::string>{"init Config", "init Logger", "deinit Logger", "deinit Config"}));
-}
-
-TEST(a_throwing_init_rolls_back_and_rethrows_unchanged) {
-    events.clear();
-    auto app = keel::compose<Config, Logger, Device, Server>();
     bool caught = false;
     try {
-        app.init();
+        auto app = keel::compose<Config, Logger, Device, Server>();
     } catch (const BrokenDevice&) {
         caught = true;
     }
     CHECK(caught);
-    // Device and Server never initialized: only Logger and Config are undone.
+    // Device's constructor didn't finish and Server was never constructed: only Logger and Config are destroyed.
     CHECK((events == std::vector<std::string>{"init Config", "init Logger", "deinit Logger", "deinit Config"}));
 }
 
 TEST(the_order_comes_from_the_dependencies_not_the_list) {
     events.clear();
-    auto app = keel::compose<Server, Logger, Config>();  // backwards
-    app.init();
-    app.deinit();
+    { auto app = keel::compose<Server, Logger, Config>(); }  // backwards
     CHECK((events == std::vector<std::string>{"init Config", "init Logger", "init Server", "deinit Server",
                                               "deinit Logger", "deinit Config"}));
 }
 
 namespace {
 class Metrics : public keel::Component<> {
-    void init() override { events.push_back("init Metrics"); }
+public:
+    Metrics() { events.push_back("init Metrics"); }
 };
 class Tracing : public keel::Component<> {
-    void init() override { events.push_back("init Tracing"); }
+public:
+    Tracing() { events.push_back("init Tracing"); }
 };
 }  // namespace
 
 TEST(independent_components_keep_the_list_order) {
     events.clear();
     auto app = keel::compose<Tracing, Server, Metrics, Logger, Config>();
-    app.init();
     CHECK((events == std::vector<std::string>{"init Tracing", "init Metrics", "init Config", "init Logger",
                                               "init Server"}));
 }
@@ -149,24 +129,7 @@ TEST(construction_follows_the_dependencies_and_destruction_reverses_it) {
     CHECK((constructed == std::vector<std::string>{"+First", "+Second", "-Second", "-First"}));
 }
 
-TEST(init_twice_is_an_error) {
-    auto app = keel::compose<Config>();
-    app.init();
-    CHECK_THROWS(app.init());
-}
-
 TEST(components_know_their_names) {
     auto app = keel::compose<Config, Logger>();
     CHECK(app.getComponent<Logger>().componentName().find("Logger") != std::string_view::npos);
-}
-
-namespace {
-class TooEarly : public keel::Component<Config> {
-public:
-    TooEarly() { getComponent<Config>(); }  // dependencies don't exist yet
-};
-}  // namespace
-
-TEST(get_component_from_a_constructor_is_an_error) {
-    CHECK_THROWS((keel::compose<Config, TooEarly>()));
 }

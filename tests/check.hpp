@@ -2,7 +2,7 @@
 //
 //   TEST(composes_in_order) {
 //       CHECK(order == expected);
-//       CHECK_THROWS(app.init());
+//       CHECK_THROWS(app.start());
 //   }
 #pragma once
 

@@ -336,6 +336,5 @@ TEST(is_valid_is_an_ordinary_constant) {
 
 TEST(members_named_like_keels_dont_matter) {
     auto app = keel::compose<UsesStorage, OwnNames, Config>();
-    app.init();
     CHECK(&app.getComponent<Storage>() == static_cast<Storage*>(&app.getComponent<OwnNames>()));
 }

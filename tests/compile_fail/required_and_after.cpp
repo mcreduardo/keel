@@ -5,12 +5,12 @@
 class Logger : public keel::Component<> {};
 
 class Server : public keel::Component<Logger, keel::After<Logger>> {
-    void init() override { getComponent<Logger>(); }
+public:
+    Server() { getComponent<Logger>(); }
 };
 
 static_assert(!keel::isValid<Logger, Server>, "isValid disagrees with compose");
 
 int main() {
     auto app = keel::compose<Logger, Server>();
-    app.init();
 }

@@ -6,7 +6,8 @@ struct Plugin {
 };
 
 class PluginMenu : public keel::Component<keel::Optional<keel::All<Plugin>>> {
-    void init() override { findComponent<Plugin>(); }
+public:
+    PluginMenu() { findComponent<Plugin>(); }
 };
 
 int main() {}

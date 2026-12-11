@@ -9,12 +9,12 @@ struct Plugin {
 class Spellcheck : public keel::Component<>, public keel::Provides<Plugin>, public Plugin {};
 
 class PluginMenu : public keel::Component<keel::After<keel::All<Plugin>>> {
-    void init() override { getAll<Plugin>(); }
+public:
+    PluginMenu() { getAll<Plugin>(); }
 };
 
 static_assert(keel::isValid<PluginMenu, Spellcheck>, "isValid disagrees with compose");
 
 int main() {
     auto app = keel::compose<PluginMenu, Spellcheck>();
-    app.init();
 }

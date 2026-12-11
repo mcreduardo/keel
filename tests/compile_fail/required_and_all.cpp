@@ -9,7 +9,8 @@ struct HealthCheck {
 class Database : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
 
 class HealthEndpoint : public keel::Component<HealthCheck, keel::All<HealthCheck>> {
-    void init() override { getAll<HealthCheck>(); }
+public:
+    HealthEndpoint() { getAll<HealthCheck>(); }
 };
 
 static_assert(!keel::isValid<HealthEndpoint, Database>, "isValid disagrees with compose");

@@ -127,20 +127,24 @@ bool onMainThread(std::string_view text) {
     return journal.thread(text) == mainThread;
 }
 
-// Logs every hook as "<hook> <class name without namespaces>".
+// Logs "<step> <class name without namespaces>".
+void note(std::string_view step, std::string_view name) {
+    const std::size_t colons = name.rfind("::");
+    if (colons != std::string_view::npos) name.remove_prefix(colons + 2);
+    journal.add(std::string(step) + " " + std::string(name));
+}
+
+// Logs every step: the constructor as "init", the destructor as "deinit".
 template <class... Entries>
 class Logged : public keel::Component<Entries...> {
+public:
+    Logged() { log("init"); }
+    ~Logged() override { log("deinit"); }
+
 protected:
-    void log(std::string_view hook) const {
-        std::string_view name = this->componentName();
-        const std::size_t colons = name.rfind("::");
-        if (colons != std::string_view::npos) name.remove_prefix(colons + 2);
-        journal.add(std::string(hook) + " " + std::string(name));
-    }
-    void init() override { log("init"); }
+    void log(std::string_view step) const { note(step, this->componentName()); }
     void start() override { log("start"); }
     void stop() noexcept override { log("stop"); }
-    void deinit() noexcept override { log("deinit"); }
 };
 
 template <class Body>
@@ -157,14 +161,14 @@ void inRounds(Body body) {
 namespace meet {
 Meeting meeting(2);
 class Left : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Left() {
         if (!meeting.arriveAndWait()) throw Failure("Left waited alone");
     }
 };
 class Right : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Right() {
         if (!meeting.arriveAndWait()) throw Failure("Right waited alone");
     }
 };
@@ -173,48 +177,30 @@ class Right : public Logged<>, public keel::AsyncInit {
 namespace visible {
 class Config : public Logged<> {
 public:
-    int port = 0;  // not atomic: the scheduler orders the write before the reads
-
-private:
-    void init() override {
-        log("init");
-        port = 8080;
-    }
+    int port = 8080;  // not atomic: the scheduler orders the write before the reads
 };
 class Database : public Logged<Config>, public keel::AsyncInit {
 public:
-    int port = 0;
-
-private:
-    void init() override {
-        log("init");
-        port = getComponent<Config>().port;
-    }
+    int port = getComponent<Config>().port;
 };
 class Server : public Logged<Database> {
 public:
-    int port = 0;
-
-private:
-    void init() override {
-        log("init");
-        port = getComponent<Database>().port;
-    }
+    int port = getComponent<Database>().port;
 };
 }  // namespace visible
 
 namespace overtake {
 Gate otherDone;
 class Slow : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Slow() {
         if (!otherDone.wait()) throw Failure("the calling thread waited for Slow instead of running Other");
     }
 };
 class AfterSlow : public Logged<Slow> {};
 class Other : public Logged<> {
-    void init() override {
-        log("init");
+public:
+    Other() {
         otherDone.open();
     }
 };
@@ -223,15 +209,15 @@ class Other : public Logged<> {
 namespace feeders {
 Gate asyncDone;
 class Unrelated : public Logged<> {
-    void init() override {
-        log("init");
+public:
+    Unrelated() {
         if (!asyncDone.wait()) throw Failure("Unrelated ran before Feeder");
     }
 };
 class Feeder : public Logged<> {};
 class Async : public Logged<Feeder>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Async() {
         asyncDone.open();
     }
 };
@@ -241,14 +227,14 @@ namespace chain {
 Gate secondDone;
 class First : public Logged<>, public keel::AsyncInit {};
 class Second : public Logged<First>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Second() {
         secondDone.open();
     }
 };
 class Waiter : public Logged<> {
-    void init() override {
-        log("init");
+public:
+    Waiter() {
         if (!secondDone.wait()) throw Failure("the async chain waited for the calling thread");
     }
 };
@@ -265,12 +251,13 @@ static_assert(keel::App<visible::Server, visible::Database, visible::Config>::in
 TEST(async_inits_run_at_the_same_time) {
     inRounds([] {
         meet::meeting.reset();
-        auto app = keel::compose<meet::Left, meet::Right>();
-        app.init();  // each init() waits for the other: one after the other, they would fail
-        CHECK(!onMainThread("init Left"));
-        CHECK(!onMainThread("init Right"));
-        CHECK(journal.thread("init Left") != journal.thread("init Right"));
-        app.deinit();
+        {
+            // Each constructor waits for the other: one after the other, they would fail.
+            auto app = keel::compose<meet::Left, meet::Right>();
+            CHECK(!onMainThread("init Left"));
+            CHECK(!onMainThread("init Right"));
+            CHECK(journal.thread("init Left") != journal.thread("init Right"));
+        }
         CHECK(onMainThread("deinit Left"));
         CHECK(onMainThread("deinit Right"));
     });
@@ -279,7 +266,6 @@ TEST(async_inits_run_at_the_same_time) {
 TEST(an_async_init_runs_after_its_dependencies_and_sees_their_work) {
     inRounds([] {
         auto app = keel::compose<visible::Server, visible::Database, visible::Config>();
-        app.init();
         CHECK((journal.texts() == std::vector<std::string>{"init Config", "init Database", "init Server"}));
         CHECK(onMainThread("init Config"));
         CHECK(!onMainThread("init Database"));
@@ -294,7 +280,6 @@ TEST(the_calling_thread_runs_other_components_while_an_async_init_runs) {
         overtake::otherDone.reset();
         // Init order: Slow, AfterSlow, Other. AfterSlow waits for Slow, which waits for Other.
         auto app = keel::compose<overtake::Slow, overtake::AfterSlow, overtake::Other>();
-        app.init();
         CHECK(journal.before("init Other", "init AfterSlow"));
         CHECK(onMainThread("init AfterSlow"));
     });
@@ -305,7 +290,6 @@ TEST(the_calling_thread_first_runs_what_an_async_init_waits_for) {
         feeders::asyncDone.reset();
         // Init order: Unrelated, Feeder, Async. Unrelated waits for Async, which needs Feeder.
         auto app = keel::compose<feeders::Unrelated, feeders::Feeder, feeders::Async>();
-        app.init();
         CHECK(journal.before("init Feeder", "init Unrelated"));  // Unrelated then waited for Async
     });
 }
@@ -313,8 +297,8 @@ TEST(the_calling_thread_first_runs_what_an_async_init_waits_for) {
 TEST(a_chain_of_async_inits_does_not_wait_for_the_calling_thread) {
     inRounds([] {
         chain::secondDone.reset();
+        // The calling thread is busy in Waiter until Second is done.
         auto app = keel::compose<chain::First, chain::Second, chain::Waiter>();
-        app.init();  // the calling thread is busy in Waiter until Second is done
         CHECK(journal.before("init First", "init Second"));
         CHECK(!onMainThread("init First"));
         CHECK(!onMainThread("init Second"));
@@ -338,15 +322,8 @@ bool probeWanted = false;
 // Async in keel::Boot<...> too: the choices wait for it.
 class Settings : public Logged<>, public keel::AsyncInit {
 public:
-    bool redis = false;
-    bool probe = false;
-
-private:
-    void init() override {
-        log("init");
-        redis = redisWanted;
-        probe = probeWanted;
-    }
+    bool redis = redisWanted;
+    bool probe = probeWanted;
 };
 
 class Redis : public Logged<>, public keel::AsyncInit, public keel::Provides<Cache>, public Cache {
@@ -363,26 +340,14 @@ struct CacheChoice : keel::Choice<Redis, Memory> {
 };
 class Repository : public Logged<Cache>, public keel::AsyncInit {
 public:
-    std::string_view cache;
-
-private:
-    void init() override {
-        log("init");
-        cache = getComponent<Cache>().kind();
-    }
+    std::string_view cache = getComponent<Cache>().kind();
 };
 
 class Spell : public Logged<>, public keel::AsyncInit, public keel::Provides<Plugin>, public Plugin {};
 class Grammar : public Logged<>, public keel::Provides<Plugin>, public Plugin {};
 class Menu : public Logged<keel::All<Plugin>>, public keel::AsyncInit {
 public:
-    std::size_t plugins = 0;
-
-private:
-    void init() override {
-        log("init");
-        plugins = getAll<Plugin>().size();
-    }
+    std::size_t plugins = getAll<Plugin>().size();
 };
 class Late : public Logged<keel::After<Menu>>, public keel::AsyncInit {};
 class Draft : public Logged<>, public keel::AsyncInit, public keel::Provides<Plugin>, public Plugin {};
@@ -401,13 +366,7 @@ struct ProbeChoice : keel::Choice<Probe, keel::None> {
 };
 class Watcher : public Logged<keel::Optional<Probe>> {
 public:
-    Probe* probe = nullptr;
-
-private:
-    void init() override {
-        log("init");
-        probe = findComponent<Probe>();
-    }
+    Probe* probe = findComponent<Probe>();
 };
 }  // namespace edges
 
@@ -417,8 +376,7 @@ TEST(async_components_in_boot_and_in_options) {
             journal.clear();
             edges::redisWanted = redis;
             auto app = keel::compose<keel::Boot<edges::Settings>, edges::Repository, edges::CacheChoice>();
-            app.init();
-            CHECK(app.getComponent<edges::Repository>().cache == (redis ? "redis" : "memory"));
+                CHECK(app.getComponent<edges::Repository>().cache == (redis ? "redis" : "memory"));
             CHECK(app.getComponent<edges::Cache>().kind() == (redis ? "redis" : "memory"));
             CHECK(!onMainThread("init Settings"));
             CHECK(!onMainThread("init Repository"));
@@ -431,13 +389,13 @@ TEST(async_components_in_boot_and_in_options) {
 
 TEST(all_and_after_order_async_components) {
     inRounds([] {
-        auto app = keel::compose<edges::Late, edges::Menu, edges::Spell, edges::Grammar>();
-        app.init();
-        CHECK(app.getComponent<edges::Menu>().plugins == 2);
-        CHECK(journal.before("init Spell", "init Menu"));
-        CHECK(journal.before("init Grammar", "init Menu"));
-        CHECK(journal.before("init Menu", "init Late"));
-        app.deinit();
+        {
+            auto app = keel::compose<edges::Late, edges::Menu, edges::Spell, edges::Grammar>();
+            CHECK(app.getComponent<edges::Menu>().plugins == 2);
+            CHECK(journal.before("init Spell", "init Menu"));
+            CHECK(journal.before("init Grammar", "init Menu"));
+            CHECK(journal.before("init Menu", "init Late"));
+        }
         CHECK(journal.before("deinit Late", "deinit Menu"));
         CHECK(journal.before("deinit Menu", "deinit Spell"));
         CHECK(journal.before("deinit Menu", "deinit Grammar"));
@@ -448,7 +406,6 @@ TEST(all_leaves_out_an_async_provider_not_picked) {
     inRounds([] {
         auto app = keel::compose<keel::Boot<edges::Settings>, edges::Menu, edges::Spell, edges::Grammar,
                                  edges::DraftChoice>();
-        app.init();
         CHECK(app.getComponent<edges::Menu>().plugins == 2);
         CHECK(!journal.has("init Draft"));
     });
@@ -456,10 +413,9 @@ TEST(all_leaves_out_an_async_provider_not_picked) {
 
 TEST(a_throwing_choose_rolls_back_the_async_boot) {
     inRounds([] {
-        auto app = keel::compose<keel::Boot<edges::Settings>, edges::ThrowingChoice>();
         std::string error;
         try {
-            app.init();
+            auto app = keel::compose<keel::Boot<edges::Settings>, edges::ThrowingChoice>();
         } catch (const Failure& e) {
             error = e.what();
         }
@@ -475,8 +431,7 @@ TEST(an_optional_async_option_is_found_only_when_picked) {
             journal.clear();
             edges::probeWanted = on;
             auto app = keel::compose<keel::Boot<edges::Settings>, edges::Watcher, edges::ProbeChoice>();
-            app.init();
-            CHECK(journal.has("init Probe") == on);
+                CHECK(journal.has("init Probe") == on);
             if (on) CHECK(!onMainThread("init Probe"));
             CHECK((app.getComponent<edges::Watcher>().probe != nullptr) == on);
         }
@@ -491,16 +446,18 @@ Gate runningStarted;
 Gate aboutToThrow;
 class Base : public Logged<> {};
 class Running : public Logged<Base>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    Running() {
         runningStarted.open();
         if (!aboutToThrow.wait()) throw Failure("Fails never threw");
         log("init end");
     }
 };
-class Fails : public Logged<Base>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+// Not Logged: its base class's destructor would log "deinit" as the throw unwinds it.
+class Fails : public keel::Component<Base>, public keel::AsyncInit {
+public:
+    Fails() {
+        note("init", "Fails");
         if (!runningStarted.wait()) throw Failure("Running never started");
         aboutToThrow.open();
         throw Failure("Fails");
@@ -511,9 +468,10 @@ class AsyncDependent : public Logged<Fails>, public keel::AsyncInit {};
 
 Meeting bothRunning(2);
 Gate secondThrew;
-class FirstToFail : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+class FirstToFail : public keel::Component<>, public keel::AsyncInit {
+public:
+    FirstToFail() {
+        note("init", "FirstToFail");
         if (!bothRunning.arriveAndWait()) throw Failure("alone");
         // So that SecondToFail most likely fails first in time (it opens the gate just
         // before throwing): a rule "first in time" would then usually, not always, be caught.
@@ -521,9 +479,10 @@ class FirstToFail : public Logged<>, public keel::AsyncInit {
         throw Failure("FirstToFail");
     }
 };
-class SecondToFail : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+class SecondToFail : public keel::Component<>, public keel::AsyncInit {
+public:
+    SecondToFail() {
+        note("init", "SecondToFail");
         if (!bothRunning.arriveAndWait()) throw Failure("alone");
         secondThrew.open();
         throw Failure("SecondToFail");
@@ -533,16 +492,17 @@ class SecondToFail : public Logged<>, public keel::AsyncInit {
 Gate asyncStarted;
 Gate syncThrowing;
 class AsyncWorker : public Logged<>, public keel::AsyncInit {
-    void init() override {
-        log("init");
+public:
+    AsyncWorker() {
         asyncStarted.open();
         if (!syncThrowing.wait()) throw Failure("Bad never threw");
         log("init end");
     }
 };
-class Bad : public Logged<> {
-    void init() override {
-        log("init");
+class Bad : public keel::Component<> {
+public:
+    Bad() {
+        note("init", "Bad");
         if (!asyncStarted.wait()) throw Failure("AsyncWorker never started");
         syncThrowing.open();
         throw Failure("Bad");
@@ -558,9 +518,10 @@ void reset() {
     syncThrowing.reset();
 }
 
-std::string initError(auto& app) {
+template <class App>
+std::string constructionError() {
     try {
-        app.init();
+        App app;
     } catch (const Failure& e) {
         return e.what();
     }
@@ -568,54 +529,40 @@ std::string initError(auto& app) {
 }
 }  // namespace failures
 
-TEST(a_failed_async_init_waits_for_the_running_ones_and_rolls_back) {
+TEST(a_failed_async_constructor_waits_for_the_running_ones_and_destroys_them) {
     inRounds([] {
         failures::reset();
-        auto app = keel::compose<failures::Base, failures::Running, failures::Fails, failures::Dependent,
-                                 failures::AsyncDependent>();
-        CHECK(failures::initError(app) == "Fails");
-        // Each call that ran, in the order they finished: Fails and Running in either order.
-        std::vector<std::string> calls;
-        for (const keel::Timing& t : app.timings()) {
-            calls.push_back(std::string(keel::toString(t.phase)) + " " + std::string(t.component) +
-                            (t.failed ? " failed" : ""));
-        }
-        CHECK(calls.size() == 5);
-        CHECK(calls[0] == "init " + std::string(keel::typeName<failures::Base>()));
-        CHECK(std::count(calls.begin(), calls.end(),
-                         "init " + std::string(keel::typeName<failures::Fails>()) + " failed") == 1);
-        CHECK(std::count(calls.begin(), calls.end(), "init " + std::string(keel::typeName<failures::Running>())) == 1);
-        CHECK(calls[3] == "deinit " + std::string(keel::typeName<failures::Running>()));
-        CHECK(calls[4] == "deinit " + std::string(keel::typeName<failures::Base>()));
-        // Running was running when Fails threw: init() waited for it, then deinitialized it.
+        using FailingApp = keel::App<failures::Base, failures::Running, failures::Fails, failures::Dependent,
+                                     failures::AsyncDependent>;
+        CHECK(failures::constructionError<FailingApp>() == "Fails");
+        // Running was running when Fails threw: the App's constructor waited for it, then destroyed it.
+        const std::vector<std::string> texts = journal.texts();
+        CHECK(texts.size() == 6);
+        CHECK(texts.front() == "init Base");
+        CHECK(journal.has("init Running"));
+        CHECK(journal.has("init Fails"));
         CHECK(journal.before("init end Running", "deinit Running"));
         CHECK(journal.before("deinit Running", "deinit Base"));
-        CHECK(!journal.has("deinit Fails"));
+        CHECK(texts.back() == "deinit Base");
         CHECK(!journal.has("init Dependent"));
         CHECK(!journal.has("init AsyncDependent"));
         CHECK(onMainThread("deinit Running"));
-        CHECK_THROWS(app.start());
-        app.deinit();  // nothing left to do
-        CHECK(journal.texts().back() == "deinit Base");
     });
 }
 
-TEST(of_several_failed_inits_the_earliest_in_init_order_is_rethrown) {
+TEST(of_several_failed_async_constructors_the_earliest_in_init_order_is_rethrown) {
     inRounds([] {
         failures::reset();
-        auto app = keel::compose<failures::FirstToFail, failures::SecondToFail>();
-        CHECK(failures::initError(app) == "FirstToFail");
-        int failed = 0;
-        for (const keel::Timing& t : app.timings()) failed += t.failed ? 1 : 0;
-        CHECK(failed == 2);
+        CHECK((failures::constructionError<keel::App<failures::FirstToFail, failures::SecondToFail>>() ==
+               "FirstToFail"));
+        CHECK((journal.texts().size() == 2));  // both constructors ran; neither is destroyed
     });
 }
 
-TEST(a_failed_sync_init_waits_for_the_running_async_ones) {
+TEST(a_failed_sync_constructor_waits_for_the_running_async_ones) {
     inRounds([] {
         failures::reset();
-        auto app = keel::compose<failures::AsyncWorker, failures::Bad>();
-        CHECK(failures::initError(app) == "Bad");
+        CHECK((failures::constructionError<keel::App<failures::AsyncWorker, failures::Bad>>() == "Bad"));
         CHECK(journal.before("init end AsyncWorker", "deinit AsyncWorker"));
         CHECK(onMainThread("deinit AsyncWorker"));
     });
@@ -666,20 +613,20 @@ struct OffChoice : keel::Choice<Off, keel::None> {
 class Spinner : public Logged<>, public keel::AsyncStart {};
 }  // namespace starts
 
-TEST(async_starts_run_at_the_same_time_after_every_init) {
+TEST(async_starts_run_at_the_same_time_after_every_constructor) {
     inRounds([] {
         starts::bothStarting.reset();
-        auto app = keel::compose<starts::Gateway, starts::Feed, starts::Ticker, starts::Slow, starts::Config>();
-        app.init();
-        CHECK(onMainThread("init Feed"));  // AsyncStart only: init() on the calling thread
-        CHECK(!onMainThread("init Slow"));
-        app.start();
-        CHECK(!onMainThread("start Feed"));
-        CHECK(!onMainThread("start Ticker"));
-        CHECK(onMainThread("start Gateway"));
-        CHECK(journal.before("start Feed", "start Gateway"));
-        CHECK(journal.before("init Slow", "start Ticker"));
-        app.deinit();
+        {
+            auto app = keel::compose<starts::Gateway, starts::Feed, starts::Ticker, starts::Slow, starts::Config>();
+            CHECK(onMainThread("init Feed"));  // AsyncStart only: constructed on the calling thread
+            CHECK(!onMainThread("init Slow"));
+            app.start();
+            CHECK(!onMainThread("start Feed"));
+            CHECK(!onMainThread("start Ticker"));
+            CHECK(onMainThread("start Gateway"));
+            CHECK(journal.before("start Feed", "start Gateway"));
+            CHECK(journal.before("init Slow", "start Ticker"));
+        }
         CHECK(journal.before("stop Gateway", "stop Feed"));
         CHECK(journal.before("stop Feed", "stop Config"));
         CHECK(onMainThread("stop Feed"));
@@ -687,40 +634,44 @@ TEST(async_starts_run_at_the_same_time_after_every_init) {
     });
 }
 
-TEST(a_failed_async_start_stops_and_deinitializes_everything) {
+TEST(a_failed_async_start_stops_the_started_ones_and_destruction_still_runs) {
     inRounds([] {
         starts::feedStarted.reset();
-        auto app = keel::compose<starts::Config, starts::Broken, starts::Starter, starts::Child>();
-        app.init();
-        std::string error;
-        try {
-            app.start();
-        } catch (const Failure& e) {
-            error = e.what();
+        {
+            auto app = keel::compose<starts::Config, starts::Broken, starts::Starter, starts::Child>();
+            std::string error;
+            try {
+                app.start();
+            } catch (const Failure& e) {
+                error = e.what();
+            }
+            CHECK(error == "Broken");
+            CHECK(journal.has("stop Starter"));  // it had started
+            CHECK(!journal.has("stop Broken"));
+            CHECK(journal.has("stop Config"));
+            CHECK(onMainThread("stop Starter"));
+            CHECK(!journal.has("start Child"));  // its thread was created, and skipped
+            CHECK(!journal.has("stop Child"));
+            CHECK(!journal.has("deinit Config"));  // constructed until the App is destroyed
         }
-        CHECK(error == "Broken");
-        CHECK(journal.has("stop Starter"));  // it had started
-        CHECK(!journal.has("stop Broken"));
-        CHECK(journal.has("stop Config"));
         CHECK(journal.before("deinit Broken", "deinit Config"));
         CHECK(journal.before("deinit Starter", "deinit Config"));
-        CHECK(onMainThread("stop Starter"));
-        CHECK(!journal.has("start Child"));  // its thread was created, and skipped
-        CHECK(!journal.has("stop Child"));
         CHECK(journal.before("deinit Child", "deinit Broken"));
+        CHECK(!journal.has("stop Child"));
     });
 }
 
 TEST(an_async_start_option_not_picked_does_not_start) {
     inRounds([] {
-        auto app = keel::compose<starts::OffChoice, starts::Spinner, starts::Config>();
-        app.init();
-        app.start();
-        CHECK(!journal.has("start Off"));
-        CHECK(!onMainThread("start Spinner"));  // the scheduler ran this phase
-        CHECK(journal.has("start Config"));
-        app.deinit();
+        {
+            auto app = keel::compose<starts::OffChoice, starts::Spinner, starts::Config>();
+            app.start();
+            CHECK(!journal.has("start Off"));
+            CHECK(!onMainThread("start Spinner"));  // the scheduler ran this phase
+            CHECK(journal.has("start Config"));
+        }
         CHECK(!journal.has("stop Off"));
+        CHECK(!journal.has("init Off"));
     });
 }
 
@@ -740,14 +691,17 @@ public:
 using ServerApp = keel::App<Server, Database, Config>;
 }  // namespace running
 
-TEST(timings_record_every_call_of_every_thread) {
+TEST(timings_record_every_step_of_every_thread) {
     inRounds([] {
         running::ServerApp app;
-        app.init();
         app.start();
-        app.deinit();
+        app.stop();
         const auto timings = app.timings();
-        CHECK(timings.size() == 12);  // 3 components, 4 calls each
+        CHECK(timings.size() == 9);  // 3 components: constructor, start, stop (destructors come later)
+        for (keel::Phase phase : {keel::Phase::init, keel::Phase::start, keel::Phase::stop}) {
+            CHECK(std::count_if(timings.begin(), timings.end(),
+                                [&](const keel::Timing& t) { return t.phase == phase; }) == 3);
+        }
         for (const keel::Timing& t : timings) CHECK(!t.failed);
     });
 }
@@ -787,13 +741,11 @@ class Feed : public Started<Logged<Config>> {};  // keel::AsyncStart through a t
 TEST(async_base_classes_are_inherited) {
     inRounds([] {
         keel::App<inherited::Config, inherited::FastDatabase, inherited::Feed> app;
-        app.init();
         app.start();
         CHECK(onMainThread("init Config"));
         CHECK(!onMainThread("init FastDatabase"));
         CHECK(onMainThread("init Feed"));
         CHECK(!onMainThread("start Feed"));
-        app.deinit();
     });
     keel::App<inherited::Config, inherited::FastDatabase, inherited::Feed> app;
     const std::string dot = app.toDot();
@@ -802,26 +754,34 @@ TEST(async_base_classes_are_inherited) {
 }
 
 // ---------------------------------------------------------------------------
-// disableAsyncForDebugging()
+// keel::disableAsyncForDebugging
 
 TEST(disabled_async_runs_everything_on_the_calling_thread) {
     inRounds([] {
-        running::ServerApp app;
-        app.disableAsyncForDebugging();
-        app.init();
+        running::ServerApp app(keel::disableAsyncForDebugging);
         app.start();
         CHECK(onMainThread("init Database"));
         CHECK(onMainThread("start Database"));
         CHECK(onMainThread("start Server"));
         CHECK((journal.texts() == std::vector<std::string>{"init Config", "init Database", "init Server",
                                                            "start Config", "start Database", "start Server"}));
-        std::string error;
-        try {
-            app.disableAsyncForDebugging();
-        } catch (const keel::Error& e) {
-            error = e.what();
+    });
+}
+
+TEST(disabled_async_works_with_compose_and_run) {
+    inRounds([] {
+        {
+            auto app =
+                keel::compose<running::Server, running::Database, running::Config>(keel::disableAsyncForDebugging);
+            app.start();
+            CHECK(onMainThread("init Database"));
+            CHECK(onMainThread("start Server"));
         }
-        CHECK(error == "keel: disableAsyncForDebugging() must be called before init()");
+        journal.clear();
+        CHECK(keel::run<running::ServerApp>(&running::Server::serve, keel::disableAsyncForDebugging) == 42);
+        CHECK(onMainThread("init Database"));
+        CHECK(onMainThread("start Database"));
+        CHECK(onMainThread("start Server"));
     });
 }
 
@@ -834,7 +794,7 @@ int created = 0;
 int failAt = 0;  // the creation that fails, from 1
 void failNth() {
     if (++created != failAt) return;
-    // First's hook has run (or is running), so the rollback has something to undo.
+    // First's step has run (or is running), so the rollback has something to undo.
     if (!firstRan.wait()) throw Failure("First never ran");
     throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "no thread");
 }
@@ -850,10 +810,10 @@ struct Hook {  // installs the hook for one test, also if it fails
 };
 
 class First : public Logged<>, public keel::AsyncInit, public keel::AsyncStart {
-    void init() override {
-        log("init");
-        firstRan.open();
-    }
+public:
+    First() { firstRan.open(); }
+
+private:
     void start() override {
         log("start");
         firstRan.open();
@@ -870,14 +830,13 @@ bool failedEntry(std::span<const keel::Timing> timings, keel::Phase phase) {
 }
 }  // namespace creation
 
-TEST(a_thread_that_cannot_be_created_fails_init_and_rolls_back) {
+TEST(a_thread_that_cannot_be_created_fails_construction_and_rolls_back) {
     inRounds([] {
         creation::firstRan.reset();
         const creation::Hook hook(2);  // Second's thread
-        auto app = keel::compose<creation::First, creation::Second, creation::Later>();
         std::string error;
         try {
-            app.init();
+            auto app = keel::compose<creation::First, creation::Second, creation::Later>();
         } catch (const std::system_error& e) {
             error = e.what();
         }
@@ -886,29 +845,29 @@ TEST(a_thread_that_cannot_be_created_fails_init_and_rolls_back) {
         CHECK(onMainThread("deinit First"));
         CHECK(!journal.has("init Second"));
         CHECK(!journal.has("init Later"));
-        CHECK(creation::failedEntry(app.timings(), keel::Phase::init));
     });
 }
 
 TEST(a_thread_that_cannot_be_created_fails_start_and_rolls_back) {
     inRounds([] {
-        auto app = keel::compose<creation::First, creation::Second, creation::Later>();
-        app.init();
-        creation::firstRan.reset();  // no thread uses it between the phases
-        const creation::Hook hook(2);
-        std::string error;
-        try {
-            app.start();
-        } catch (const std::system_error& e) {
-            error = e.what();
+        {
+            auto app = keel::compose<creation::First, creation::Second, creation::Later>();
+            creation::firstRan.reset();  // no thread uses it between the phases
+            const creation::Hook hook(2);
+            std::string error;
+            try {
+                app.start();
+            } catch (const std::system_error& e) {
+                error = e.what();
+            }
+            CHECK(error.find("no thread") != std::string::npos);
+            CHECK(journal.before("start First", "stop First"));
+            CHECK(!journal.has("start Second"));
+            CHECK(!journal.has("start Later"));
+            CHECK(!journal.has("stop Second"));
+            CHECK(creation::failedEntry(app.timings(), keel::Phase::start));
         }
-        CHECK(error.find("no thread") != std::string::npos);
-        CHECK(journal.before("start First", "stop First"));
-        CHECK(!journal.has("start Second"));
-        CHECK(!journal.has("start Later"));
-        CHECK(!journal.has("stop Second"));
         CHECK(journal.before("deinit Later", "deinit Second"));
         CHECK(journal.has("deinit First"));
-        CHECK(creation::failedEntry(app.timings(), keel::Phase::start));
     });
 }

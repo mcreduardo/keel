@@ -5,8 +5,8 @@
 //      └ ─ ─ ─> Clock (optional) ──> Console
 //
 // The compose<...> list can be in any order: keel checks it at compile time and derives
-// the init order from the dependencies. The second composition leaves Clock out, which is
-// fine because Greeter declares it keel::Optional.
+// the init (construction) order from the dependencies. The second composition leaves
+// Clock out, which is fine because Greeter declares it keel::Optional.
 //
 // Build: c++ -std=c++20 -I.. compose.cpp -o compose     (Linux: add -pthread)
 // Run:   ./compose Ada
@@ -29,66 +29,52 @@ private:
 
 class Console : public keel::Component<> {
 public:
+    Console() { print("[console] init"); }
+    ~Console() override { print("[console] deinit"); }
     void print(const std::string& line) const { std::printf("%s\n", line.c_str()); }
-
-private:
-    void init() override { print("[console] init"); }
-    void deinit() noexcept override { print("[console] deinit"); }
 };
 
 // Counts the greetings; uses the Console to report.
 class Clock : public keel::Component<Console> {
 public:
+    Clock() { console_.print("[clock] init"); }
+    ~Clock() override { console_.print("[clock] deinit"); }  // Console is still up
     int tick() { return ++ticks_; }
 
 private:
-    void init() override {
-        console_ = &getComponent<Console>();
-        console_->print("[clock] init");
-    }
-    void deinit() noexcept override { console_->print("[clock] deinit"); }  // Console is still up
-
-    const Console* console_ = nullptr;
+    const Console& console_ = getComponent<Console>();
     int ticks_ = 0;
 };
 
 // Uses Settings and Console, and Clock if the application has one.
 class Greeter : public keel::Component<Settings, Console, keel::Optional<Clock>> {
 public:
+    Greeter() { console_.print("[greeter] init"); }
+    ~Greeter() override { console_.print("[greeter] deinit"); }
     void greet() {
         const std::string tick = clock_ != nullptr ? " (tick " + std::to_string(clock_->tick()) + ")" : "";
-        console_->print("hello, " + settings_->name() + tick);
+        console_.print("hello, " + settings_.name() + tick);
     }
 
 private:
-    void init() override {
-        // Dependencies are usable from init() on: fetch them once and keep them.
-        settings_ = &getComponent<Settings>();
-        console_ = &getComponent<Console>();
-        clock_ = findComponent<Clock>();  // nullptr if Clock isn't composed
-        console_->print("[greeter] init");
-    }
-    void deinit() noexcept override { console_->print("[greeter] deinit"); }
-
-    const Settings* settings_ = nullptr;
-    const Console* console_ = nullptr;
-    Clock* clock_ = nullptr;
+    // Dependencies are usable from the constructor on, member initializers included.
+    const Settings& settings_ = getComponent<Settings>();
+    const Console& console_ = getComponent<Console>();
+    Clock* clock_ = findComponent<Clock>();  // nullptr if Clock isn't composed
 };
 
 int main(int argc, char** argv) try {
     std::printf("== with a Clock\n");
     {
-        // Any order: Console and Settings are initialized first, Greeter last.
+        // Any order: Console and Settings are constructed first, Greeter last.
         auto app = keel::compose<Greeter, Clock, Console, Settings>(argc, argv);
-        app.init();
         app.getComponent<Greeter>().greet();
         app.getComponent<Greeter>().greet();
-    }  // the destructor deinitializes, in reverse order
+    }  // the App's destructor destroys the components, in reverse order
 
     std::printf("== without a Clock\n");
     {
         auto app = keel::compose<Greeter, Console, Settings>(argc, argv);
-        app.init();
         app.getComponent<Greeter>().greet();
     }
 

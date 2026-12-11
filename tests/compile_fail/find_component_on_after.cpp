@@ -4,12 +4,12 @@
 class Migrations : public keel::Component<> {};
 
 class Server : public keel::Component<keel::After<Migrations>> {
-    void init() override { findComponent<Migrations>(); }
+public:
+    Server() { findComponent<Migrations>(); }
 };
 
 static_assert(keel::isValid<Migrations, Server>, "isValid disagrees with compose");
 
 int main() {
     auto app = keel::compose<Migrations, Server>();
-    app.init();
 }

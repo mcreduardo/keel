@@ -1,11 +1,11 @@
 // runtime_choices: decisions that depend on configuration, inside a composition that is
 // checked at compile time.
 //
-//   a plain component that creates the configured implementation in init()   (Compression)
-//   keel::Boot<...>          what the choices read, built and initialized first (Flags)
+//   a plain component that creates the configured implementation when constructed (Compression)
+//   keel::Boot<...>          what the choices read, constructed first           (Flags)
 //   keel::Choice<...>        options built only when picked                     (CacheChoice, TelemetryChoice)
 //   keel::None               the empty option: a feature that is off            (TelemetryChoice)
-//   keel::run<App>(&C::f)    init, start, call a component's function, stop, deinit
+//   keel::run<App>(&C::f)    construct, start, call a component's function, stop, destroy
 //
 // Build: c++ -std=c++20 -I.. runtime_choices.cpp -o runtime_choices     (Linux: add -pthread)
 // Run:   ./runtime_choices                       memory cache, no compression, no telemetry
@@ -53,16 +53,16 @@ public:
 
 class Compression : public keel::Component<Flags>, public keel::Provides<Compressor>, public Compressor {
 public:
-    const char* name() const override { return impl_->name(); }  // forwards to the chosen one
-
-private:
-    void init() override {
+    Compression() {
         if (getComponent<Flags>().zip) {
             impl_ = std::make_unique<ZipCompressor>();
         } else {
             impl_ = std::make_unique<NoCompressor>();
         }
     }
+    const char* name() const override { return impl_->name(); }  // forwards to the chosen one
+
+private:
     std::unique_ptr<Compressor> impl_;
 };
 
@@ -88,7 +88,7 @@ public:
 
 using Redis = keel::Bundle<RedisCache, RedisConnection>;
 
-// Made once keel::Boot<...> is initialized; reads only boot components.
+// Made once keel::Boot<...> is constructed; reads only boot components.
 struct CacheChoice : keel::Choice<Redis, MemoryCache> {
     static Pick choose(const Flags& flags) {
         if (flags.redis && flags.memory) throw std::runtime_error("choose one cache: --redis or --memory");
@@ -111,21 +111,15 @@ struct TelemetryChoice : keel::Choice<Telemetry, keel::None> {
 class Service : public keel::Component<Cache, Compressor, keel::Optional<Telemetry>> {
 public:
     int serve() {
-        std::printf("serving with the %s cache and %s compression\n", cache_->kind(), compressor_->name());
+        std::printf("serving with the %s cache and %s compression\n", cache_.kind(), compressor_.name());
         if (telemetry_ != nullptr) telemetry_->count("request");
         return 0;
     }
 
 private:
-    void init() override {
-        cache_ = &getComponent<Cache>();            // the option picked
-        compressor_ = &getComponent<Compressor>();  // always there
-        telemetry_ = findComponent<Telemetry>();    // nullptr when not picked
-    }
-
-    const Cache* cache_ = nullptr;
-    const Compressor* compressor_ = nullptr;
-    const Telemetry* telemetry_ = nullptr;
+    const Cache& cache_ = getComponent<Cache>();                 // the option picked
+    const Compressor& compressor_ = getComponent<Compressor>();  // always there
+    const Telemetry* telemetry_ = findComponent<Telemetry>();    // nullptr when not picked
 };
 
 using ServiceApp = keel::App<keel::Boot<Flags>, Service, CacheChoice, TelemetryChoice, Compression>;

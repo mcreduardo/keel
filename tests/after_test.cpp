@@ -16,10 +16,6 @@ class Part : public keel::Component<Deps...> {
 public:
     Part() { events.push_back(std::string("+") + Name); }
     ~Part() override { events.push_back(std::string("-") + Name); }
-
-private:
-    void init() override { events.push_back(std::string("init ") + Name); }
-    void deinit() noexcept override { events.push_back(std::string("deinit ") + Name); }
 };
 
 using Database = Part<'D'>;
@@ -32,20 +28,16 @@ TEST(after_orders_a_composed_component_first) {
     events.clear();
     {
         auto app = keel::compose<Server, Database, Migrations>();  // Server listed first
-        app.init();
-        app.deinit();
     }
-    CHECK((events == std::vector<std::string>{"+D", "+M", "+S", "init D", "init M", "init S", "deinit S",
-                                              "deinit M", "deinit D", "-S", "-M", "-D"}));
+    CHECK((events == std::vector<std::string>{"+D", "+M", "+S", "-S", "-M", "-D"}));
 }
 
 TEST(after_an_absent_component_is_ignored) {
     events.clear();
     {
         auto app = keel::compose<Server, Database>();  // no Migrations: Server keeps its place
-        app.init();
     }
-    CHECK((events == std::vector<std::string>{"+S", "+D", "init S", "init D", "deinit D", "deinit S", "-D", "-S"}));
+    CHECK((events == std::vector<std::string>{"+S", "+D", "-D", "-S"}));
 }
 
 namespace {
@@ -56,13 +48,10 @@ TEST(after_combines_with_the_other_dependency_kinds) {
     events.clear();
     {
         auto app = keel::compose<Cache, Server, Migrations, Database>();
-        app.init();
     }
     // Database (required) and Migrations (optional) before Cache; Server before Cache (Cache's
     // After<Server>) and after Migrations (Server's After<Migrations>).
-    CHECK((events == std::vector<std::string>{"+D", "+M", "+S", "+C", "init D", "init M", "init S", "init C",
-                                              "deinit C", "deinit S", "deinit M", "deinit D", "-C", "-S", "-M",
-                                              "-D"}));
+    CHECK((events == std::vector<std::string>{"+D", "+M", "+S", "+C", "-C", "-S", "-M", "-D"}));
 }
 
 TEST(only_the_component_with_after_moves) {
@@ -83,10 +72,8 @@ TEST(after_is_transitive) {
     events.clear();
     {
         auto app = keel::compose<First, Second, Third>();
-        app.init();
     }
-    CHECK((events == std::vector<std::string>{"+3", "+2", "+1", "init 3", "init 2", "init 1", "deinit 1",
-                                              "deinit 2", "deinit 3", "-1", "-2", "-3"}));
+    CHECK((events == std::vector<std::string>{"+3", "+2", "+1", "-1", "-2", "-3"}));
 }
 
 namespace {
@@ -129,15 +116,12 @@ TEST(after_all_orders_after_every_provider) {
     events.clear();
     {
         auto app = keel::compose<Closer, FileSink, Database, NetSink>();
-        app.init();
         CHECK((app.initOrder() == std::array<std::string_view, 4>{keel::typeName<FileSink>(),
                                                                   keel::typeName<Database>(),
                                                                   keel::typeName<NetSink>(),
                                                                   keel::typeName<Closer>()}));
     }
-    CHECK((events == std::vector<std::string>{"+F", "+D", "+N", "+Z", "init F", "init D", "init N", "init Z",
-                                              "deinit Z", "deinit N", "deinit D", "deinit F", "-Z", "-N", "-D",
-                                              "-F"}));
+    CHECK((events == std::vector<std::string>{"+F", "+D", "+N", "+Z", "-Z", "-N", "-D", "-F"}));
 }
 
 TEST(after_all_without_a_provider_is_ignored) {
@@ -148,7 +132,7 @@ TEST(after_all_without_a_provider_is_ignored) {
 
 namespace {
 
-// A choice: which sink exists is known in init(), so After<Sink> comes after either.
+// A choice: which sink exists is known only at run time, so After<Sink> comes after either.
 template <char Name>
 class OptionSink : public Part<Name>, public keel::Provides<Sink>, public Sink {};
 
@@ -165,8 +149,6 @@ TEST(after_an_interface_of_options_orders_after_the_one_picked) {
     events.clear();
     {
         auto app = keel::compose<Flusher, SinkChoice>();
-        CHECK(events.empty());  // with a choice, built in init()
-        app.init();
     }
-    CHECK((events == std::vector<std::string>{"+R", "+X", "init R", "init X", "deinit X", "deinit R", "-X", "-R"}));
+    CHECK((events == std::vector<std::string>{"+R", "+X", "-X", "-R"}));
 }

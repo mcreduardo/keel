@@ -10,7 +10,8 @@
 
 namespace keel {
 
-/// A lifecycle hook of a component, as recorded in keel::Timing.
+/// A lifecycle step of a component, as recorded in keel::Timing: init is its constructor,
+/// deinit its destructor.
 enum class Phase { init, start, stop, deinit };
 
 /// The name of a phase: "init", "start", "stop" or "deinit".
@@ -33,7 +34,7 @@ struct Timing {
     std::string_view component;            // the component's name, as in App::initOrder()
     Phase phase = Phase::init;
     std::chrono::nanoseconds duration{};   // measured with std::chrono::steady_clock
-    bool failed = false;                   // the call threw (init() or start()); the rollback follows
+    bool failed = false;                   // start() threw; the rollback follows
 };
 
 namespace detail {

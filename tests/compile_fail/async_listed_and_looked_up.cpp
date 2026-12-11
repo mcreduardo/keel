@@ -5,7 +5,8 @@
 class Config : public keel::Component<> {};
 
 class Database : public keel::Component<Config, keel::AsyncInit> {
-    void init() override { getComponent<keel::AsyncInit>(); }
+public:
+    Database() { getComponent<keel::AsyncInit>(); }
 };
 
 static_assert(!keel::isValid<Config, Database>, "isValid disagrees with compose");

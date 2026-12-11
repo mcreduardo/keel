@@ -20,12 +20,12 @@ struct Failure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-enum class Behavior { normal, failInit, failStart, slowInit };
+enum class Behavior { normal, failStart, slowInit };
 
 template <char Name, Behavior behavior = Behavior::normal, class... Deps>
 class Part : public keel::Component<Deps...> {
-    void init() override {
-        if (behavior == Behavior::failInit) throw Failure("init");
+public:
+    Part() {
         if (behavior == Behavior::slowInit) {
             // Busy-waits on the clock keel measures with, so the recorded duration is at
             // least 1 ms however the thread is scheduled.
@@ -34,6 +34,8 @@ class Part : public keel::Component<Deps...> {
             }
         }
     }
+
+private:
     void start() override {
         if (behavior == Behavior::failStart) throw Failure("start");
     }
@@ -92,60 +94,42 @@ TEST(init_order_names_the_components_in_init_order) {
 TEST(init_order_includes_options_not_picked) {
     using Off = intro::OffPart<'O', A>;
     auto app = keel::compose<intro::NeverPicked<Off>, A>();
-    app.init();
     CHECK(app.initOrder().size() == 2);
     CHECK(app.initOrder()[1] == keel::typeName<Off>());
 }
 
-TEST(timings_record_every_lifecycle_call_in_call_order) {
+TEST(timings_record_every_lifecycle_step_in_order) {
     auto app = keel::compose<C, B, A>();
-    CHECK(app.timings().empty());
-    app.init();
-    app.start();
-    app.stop();
-    app.deinit();
     const std::string a(keel::typeName<A>()), b(keel::typeName<B>()), c(keel::typeName<C>());
     CHECK((intro::entries(app.timings()) ==
-           std::vector<intro::Entry>{{a, Phase::init, false},   {b, Phase::init, false},   {c, Phase::init, false},
-                                     {a, Phase::start, false},  {b, Phase::start, false},  {c, Phase::start, false},
-                                     {c, Phase::stop, false},   {b, Phase::stop, false},   {a, Phase::stop, false},
-                                     {c, Phase::deinit, false}, {b, Phase::deinit, false}, {a, Phase::deinit, false}}));
+           std::vector<intro::Entry>{{a, Phase::init, false}, {b, Phase::init, false}, {c, Phase::init, false}}));
+    app.start();
+    app.stop();
+    CHECK((intro::entries(app.timings()) ==
+           std::vector<intro::Entry>{{a, Phase::init, false},  {b, Phase::init, false},  {c, Phase::init, false},
+                                     {a, Phase::start, false}, {b, Phase::start, false}, {c, Phase::start, false},
+                                     {c, Phase::stop, false},  {b, Phase::stop, false},  {a, Phase::stop, false}}));
     for (const keel::Timing& t : app.timings()) CHECK(t.duration >= std::chrono::nanoseconds(0));
-    app.deinit();  // nothing more to record
-    CHECK(app.timings().size() == 12);
+    app.stop();  // nothing more to record
+    CHECK(app.timings().size() == 9);
 }
 
-TEST(timings_measure_the_hook) {
+TEST(timings_measure_the_constructor) {
     using Slow = Part<'S', Behavior::slowInit>;
     auto app = keel::compose<Slow>();
-    app.init();
     CHECK(app.timings().size() == 1);
     CHECK(app.timings()[0].duration >= std::chrono::milliseconds(1));
-}
-
-TEST(a_failed_init_is_recorded_before_the_rollback) {
-    using Bad = Part<'X', Behavior::failInit, B>;
-    auto app = keel::compose<Bad, B, A>();
-    CHECK_THROWS(app.init());
-    const std::string a(keel::typeName<A>()), b(keel::typeName<B>()), x(keel::typeName<Bad>());
-    CHECK((intro::entries(app.timings()) == std::vector<intro::Entry>{{a, Phase::init, false},
-                                                                      {b, Phase::init, false},
-                                                                      {x, Phase::init, true},
-                                                                      {b, Phase::deinit, false},
-                                                                      {a, Phase::deinit, false}}));
 }
 
 TEST(a_failed_start_is_recorded_before_the_rollback) {
     using Bad = Part<'X', Behavior::failStart, B>;
     auto app = keel::compose<Bad, B, A>();
-    app.init();
     CHECK_THROWS(app.start());
     const std::string a(keel::typeName<A>()), b(keel::typeName<B>()), x(keel::typeName<Bad>());
     CHECK((intro::entries(app.timings()) ==
-           std::vector<intro::Entry>{{a, Phase::init, false},   {b, Phase::init, false},   {x, Phase::init, false},
-                                     {a, Phase::start, false},  {b, Phase::start, false},  {x, Phase::start, true},
-                                     {b, Phase::stop, false},   {a, Phase::stop, false},   {x, Phase::deinit, false},
-                                     {b, Phase::deinit, false}, {a, Phase::deinit, false}}));
+           std::vector<intro::Entry>{{a, Phase::init, false},  {b, Phase::init, false},  {x, Phase::init, false},
+                                     {a, Phase::start, false}, {b, Phase::start, false}, {x, Phase::start, true},
+                                     {b, Phase::stop, false},  {a, Phase::stop, false}}));
 }
 
 TEST(an_option_not_picked_has_no_timings) {
@@ -155,8 +139,7 @@ TEST(an_option_not_picked_has_no_timings) {
     const std::string a(keel::typeName<A>());
     CHECK((intro::entries(app.timings()) == std::vector<intro::Entry>{{a, Phase::init, false},
                                                                       {a, Phase::start, false},
-                                                                      {a, Phase::stop, false},
-                                                                      {a, Phase::deinit, false}}));
+                                                                      {a, Phase::stop, false}}));
 }
 
 TEST(phases_have_names) {
@@ -263,10 +246,7 @@ TEST(to_dot_draws_components_and_edges) {
   n1 -> n3 [style=bold, label="intro::Check"];
 }
 )";
-    CHECK(app.toDot() == expected);
-
-    // After init(), the option not picked is gray; its edges stay.
-    app.init();
+    // The option not picked is gray; its edges stay.
     std::string picked = expected;
     const std::string redis = R"(n8 [label="intro::Redis\nprovides intro::Cache\noption of intro::CacheChoice"];)";
     picked.replace(picked.find(redis), redis.size(),

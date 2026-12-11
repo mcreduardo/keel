@@ -18,6 +18,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <utility>
 
 class Config : public keel::Component<> {};
 
@@ -29,19 +30,27 @@ public:
 // Provides itself, so a subclass (InMemoryDatabase) can take its place.
 class Database : public keel::Component<Config, Logger>, public keel::Provides<Database> {
 public:
-    virtual std::string name() const { return "postgres"; }
+    Database() : Database("postgres") {}
+    const std::string& name() const { return name_; }
+
+protected:
+    // A subclass passes its name: a virtual call from this constructor wouldn't reach it.
+    explicit Database(std::string name) : name_(std::move(name)) {
+        getComponent<Logger>().info("connected to " + name_);
+    }
 
 private:
-    void init() override { getComponent<Logger>().info("connected to " + name()); }
+    std::string name_;
 };
 
 class InMemoryDatabase : public Database {
 public:
-    std::string name() const override { return "in-memory"; }
+    InMemoryDatabase() : Database("in-memory") {}
 };
 
 class Migrations : public keel::Component<Database, Logger> {
-    void init() override { getComponent<Logger>().info("schema up to date"); }
+public:
+    Migrations() { getComponent<Logger>().info("schema up to date"); }
 };
 
 class Router : public keel::Component<Database, Logger> {};

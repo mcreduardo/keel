@@ -1,8 +1,8 @@
-// async: slow init() and start() on threads of their own.
+// async: slow constructors (init) and start() on threads of their own.
 //
-// Database and Cache take ~100 ms to connect and derive from keel::AsyncInit: each runs
-// its init() on its own thread as soon as its dependencies are done. Meanwhile the main
-// thread initializes what doesn't wait for them (AuditLog), then comes back for Metrics
+// Database and Cache take ~100 ms to connect and derive from keel::AsyncInit: each is
+// constructed on its own thread as soon as its dependencies are. Meanwhile the main
+// thread constructs what doesn't wait for them (AuditLog), then comes back for Metrics
 // and HttpServer. Feed derives from keel::AsyncStart: its start() (subscribing) runs on
 // its own thread too.
 //
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -42,26 +43,31 @@ private:
 };
 
 class Config : public keel::Component<Logger> {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 20); }
+public:
+    Config() { getComponent<Logger>().step(componentName(), "init", 20); }
 };
 
 // Slow to connect. They don't depend on each other, so they connect at the same time.
 class Database : public keel::Component<Config, Logger>, public keel::AsyncInit {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 100); }
+public:
+    Database() { getComponent<Logger>().step(componentName(), "init", 100); }
 };
 
 class Cache : public keel::Component<Config, Logger>, public keel::AsyncInit {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 100); }
+public:
+    Cache() { getComponent<Logger>().step(componentName(), "init", 100); }
 };
 
 // Doesn't wait for anything async: the main thread runs it while they connect.
 class AuditLog : public keel::Component<Logger> {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 20); }
+public:
+    AuditLog() { getComponent<Logger>().step(componentName(), "init", 20); }
 };
 
 // Reports the Database's pool size, so it comes after it (ordering only).
 class Metrics : public keel::Component<Logger, keel::After<Database>> {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 20); }
+public:
+    Metrics() { getComponent<Logger>().step(componentName(), "init", 20); }
 };
 
 // Subscribing takes a while: start() on its own thread. start() must return; work that
@@ -72,7 +78,10 @@ class Feed : public keel::Component<Logger>, public keel::AsyncStart {
 };
 
 class HttpServer : public keel::Component<Database, Cache, Logger, keel::Optional<Metrics>> {
-    void init() override { getComponent<Logger>().step(componentName(), "init", 20); }
+public:
+    HttpServer() { getComponent<Logger>().step(componentName(), "init", 20); }
+
+private:
     void start() override { getComponent<Logger>().step(componentName(), "start"); }
     void stop() noexcept override { getComponent<Logger>().step(componentName(), "stop"); }
 };
@@ -80,18 +89,23 @@ class HttpServer : public keel::Component<Database, Cache, Logger, keel::Optiona
 using Server = keel::App<HttpServer, Metrics, Database, Cache, Config, AuditLog, Feed, Logger>;
 
 int main(int argc, char** argv) try {
-    Server app;
-    if (argc > 1 && std::strcmp(argv[1], "--sync") == 0) app.disableAsyncForDebugging();  // before init()
+    const bool sync = argc > 1 && std::strcmp(argv[1], "--sync") == 0;
 
     const auto begin = std::chrono::steady_clock::now();
     std::printf("init:\n");
-    app.init();  // returns when every init() has finished, async ones included
+    // Constructing returns when every constructor has finished, async ones included.
+    std::optional<Server> app;
+    if (sync) {
+        app.emplace(keel::disableAsyncForDebugging);
+    } else {
+        app.emplace();
+    }
     const auto initDone = std::chrono::steady_clock::now();
     std::printf("start:\n");
-    app.start();
+    app->start();
     std::printf("stop:\n");
-    app.stop();  // always on this thread, in reverse order
-    app.deinit();
+    app->stop();  // always on this thread, in reverse order
+    app.reset();  // destroys the components, in reverse order
 
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(initDone - begin);
     std::printf("init took %lld ms\n", static_cast<long long>(ms.count()));

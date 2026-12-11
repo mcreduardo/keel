@@ -2,7 +2,8 @@
 #include <keel.hpp>
 
 class Database : public keel::Component<>, public keel::AsyncInit {
-    void init() override { getComponent<keel::AsyncInit>(); }
+public:
+    Database() { getComponent<keel::AsyncInit>(); }
 };
 
 static_assert(keel::isValid<Database>, "isValid disagrees with compose");

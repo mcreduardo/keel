@@ -77,60 +77,66 @@ public:
     const std::string& endpoint() const { return endpoint_; }
 
 private:
-    void init() override {
-        path_ = getComponent<CliArgs>().configPath();
-        // A real agent parses the file at path_. Fixed values here.
-        devices_ = {"imu0", "gps0", "baro0"};
-        workers_ = 2;
-        endpoint_ = "collector.local:9000";
-    }
-
-    std::string path_;
-    std::vector<std::string> devices_;
-    int workers_ = 1;
-    std::string endpoint_;
+    std::string path_ = getComponent<CliArgs>().configPath();
+    // A real agent parses the file at path_. Fixed values here.
+    std::vector<std::string> devices_ = {"imu0", "gps0", "baro0"};
+    int workers_ = 2;
+    std::string endpoint_ = "collector.local:9000";
 };
 
 // --- Logger -------------------------------------------------------------------
 class Logger : public keel::Component<Config> {
 public:
+    Logger() { info("logger up, config " + getComponent<Config>().path()); }
+    ~Logger() override { info("logger down"); }
+
     void info(const std::string& message) const {
         std::lock_guard lock(mutex_);
         std::printf("[info] %s\n", message.c_str());
     }
 
 private:
-    void init() override { info("logger up, config " + getComponent<Config>().path()); }
-    void deinit() noexcept override { info("logger down"); }
-
     mutable std::mutex mutex_;
 };
 
 // --- DeviceManager: open device handles (fake hardware) -----------------------
 class DeviceManager : public keel::Component<Config, Logger> {
 public:
+    DeviceManager() {
+        for (const auto& d : devices_) logger_.info("opened " + d);
+    }
+    ~DeviceManager() override {
+        for (const auto& d : devices_) logger_.info("closed " + d);  // the Logger is still up
+    }
+
     std::size_t count() const { return devices_.size(); }
     double read(std::size_t device) { return 10.0 * static_cast<double>(device + 1) + static_cast<double>(++reads_ % 3); }
     const std::string& name(std::size_t device) const { return devices_[device]; }
 
 private:
-    void init() override {
-        logger_ = &getComponent<Logger>();
-        devices_ = getComponent<Config>().devices();
-        for (const auto& d : devices_) logger_->info("opened " + d);
-    }
-    void deinit() noexcept override {
-        for (const auto& d : devices_) logger_->info("closed " + d);  // the Logger is still up
-    }
-
-    const Logger* logger_ = nullptr;
-    std::vector<std::string> devices_;
+    const Logger& logger_ = getComponent<Logger>();
+    std::vector<std::string> devices_ = getComponent<Config>().devices();
     std::atomic<int> reads_{0};
 };
 
 // --- WorkerPool: threads ------------------------------------------------------
 class WorkerPool : public keel::Component<Config, Logger> {
 public:
+    WorkerPool() {
+        const int n = getComponent<Config>().workers();
+        for (int i = 0; i < n; ++i) threads_.emplace_back([this] { work(); });
+        logger_.info("worker pool up, " + std::to_string(n) + " threads");
+    }
+    ~WorkerPool() override {
+        {
+            std::lock_guard lock(mutex_);
+            done_ = true;
+        }
+        wake_.notify_all();
+        for (auto& t : threads_) t.join();
+        logger_.info("worker pool down");  // safe: Logger outlives us, keel guarantees it
+    }
+
     std::future<double> submit(std::function<double()> task) {
         std::packaged_task<double()> job(std::move(task));
         auto result = job.get_future();
@@ -143,21 +149,6 @@ public:
     }
 
 private:
-    void init() override {
-        logger_ = &getComponent<Logger>();
-        const int n = getComponent<Config>().workers();
-        for (int i = 0; i < n; ++i) threads_.emplace_back([this] { work(); });
-        logger_->info("worker pool up, " + std::to_string(n) + " threads");
-    }
-    void deinit() noexcept override {
-        {
-            std::lock_guard lock(mutex_);
-            done_ = true;
-        }
-        wake_.notify_all();
-        for (auto& t : threads_) t.join();
-        logger_->info("worker pool down");  // safe: Logger outlives us, keel guarantees it
-    }
     void work() {
         for (;;) {
             std::packaged_task<double()> job;
@@ -172,7 +163,7 @@ private:
         }
     }
 
-    const Logger* logger_ = nullptr;
+    const Logger& logger_ = getComponent<Logger>();
     std::vector<std::thread> threads_;
     std::queue<std::packaged_task<double()>> queue_;
     std::mutex mutex_;
@@ -183,11 +174,13 @@ private:
 // --- Aggregator: business logic -----------------------------------------------
 class Aggregator : public keel::Component<DeviceManager, WorkerPool, Logger> {
 public:
+    Aggregator() { getComponent<Logger>().info("aggregating " + std::to_string(devices_.count()) + " devices"); }
+
     // Reads every device on the worker pool and returns the mean of this round.
     double collect() {
         std::vector<std::future<double>> reads;
-        for (std::size_t d = 0; d < devices_->count(); ++d) {
-            reads.push_back(pool_->submit([this, d] { return devices_->read(d); }));
+        for (std::size_t d = 0; d < devices_.count(); ++d) {
+            reads.push_back(pool_.submit([this, d] { return devices_.read(d); }));
         }
         double sum = 0;
         for (auto& r : reads) sum += r.get();
@@ -197,14 +190,8 @@ public:
     int rounds() const { return rounds_; }
 
 private:
-    void init() override {
-        devices_ = &getComponent<DeviceManager>();
-        pool_ = &getComponent<WorkerPool>();
-        getComponent<Logger>().info("aggregating " + std::to_string(devices_->count()) + " devices");
-    }
-
-    DeviceManager* devices_ = nullptr;
-    WorkerPool* pool_ = nullptr;
+    DeviceManager& devices_ = getComponent<DeviceManager>();
+    WorkerPool& pool_ = getComponent<WorkerPool>();
     int rounds_ = 0;
 };
 
@@ -213,24 +200,17 @@ class Exporter : public keel::Component<Aggregator, Config, CliArgs, Logger> {
 public:
     int run() {
         for (int i = 0; i < rounds_; ++i) {
-            const double mean = aggregator_->collect();
-            logger_->info("export to " + endpoint_ + ": mean=" + std::to_string(mean));
+            const double mean = aggregator_.collect();
+            logger_.info("export to " + endpoint_ + ": mean=" + std::to_string(mean));
         }
         return 0;
     }
 
 private:
-    void init() override {
-        aggregator_ = &getComponent<Aggregator>();
-        logger_ = &getComponent<Logger>();
-        endpoint_ = getComponent<Config>().endpoint();
-        rounds_ = getComponent<CliArgs>().rounds();
-    }
-
-    Aggregator* aggregator_ = nullptr;
-    const Logger* logger_ = nullptr;
-    std::string endpoint_;
-    int rounds_ = 0;
+    Aggregator& aggregator_ = getComponent<Aggregator>();
+    const Logger& logger_ = getComponent<Logger>();
+    std::string endpoint_ = getComponent<Config>().endpoint();
+    int rounds_ = getComponent<CliArgs>().rounds();
 };
 
 // --- The composition root -----------------------------------------------------

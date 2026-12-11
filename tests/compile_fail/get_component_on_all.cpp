@@ -6,7 +6,8 @@ struct HealthCheck {
 };
 
 class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
-    void init() override { getComponent<HealthCheck>(); }
+public:
+    HealthEndpoint() { getComponent<HealthCheck>(); }
 };
 
 int main() {}

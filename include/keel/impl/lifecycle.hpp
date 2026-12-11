@@ -29,19 +29,12 @@ inline TestHooks testHooks;
 
 inline void Registry::stopAll() noexcept {
     for (auto it = components_.rbegin(); it != components_.rend(); ++it) {
-        ComponentBase& c = **it;
-        if (c.state_ != ComponentBase::State::started) continue;
-        timed(Phase::stop, c, &ComponentBase::stop);
-        c.state_ = ComponentBase::State::initialized;
-    }
-}
-
-inline void Registry::deinitAll() noexcept {
-    for (auto it = components_.rbegin(); it != components_.rend(); ++it) {
-        ComponentBase& c = **it;
-        if (c.state_ != ComponentBase::State::initialized) continue;
-        timed(Phase::deinit, c, &ComponentBase::deinit);
-        c.state_ = ComponentBase::State::deinitialized;
+        ComponentBase* c = *it;
+        if (c == nullptr || c->state_ != ComponentBase::State::started) continue;
+        const auto begin = std::chrono::steady_clock::now();
+        c->stop();
+        record(Phase::stop, c->name_, begin, false);
+        c->state_ = ComponentBase::State::ready;
     }
 }
 
@@ -52,22 +45,21 @@ inline void Registry::deinitAll() noexcept {
 // so a dependency's hook happens-before its dependents'. No deadlock: the graph is acyclic.
 class Registry::Schedule {
 public:
-    // The components from index begin on; those before it are done already.
-    Schedule(Registry& registry, Phase phase, std::size_t begin)
+    Schedule(Registry& registry, Phase phase, Steps& steps)
         : registry_(registry),
           phase_(phase),
-          begin_(begin),
-          size_(registry.components_.size() - begin),
+          steps_(steps),
+          size_(steps.size()),
           async_(size_, 0),
           feedsAsync_(size_, 0),
           dependencies_(size_),
           status_(size_, Status::pending) {
         std::size_t asyncCount = 0;
         for (std::size_t i = 0; i < size_; ++i) {
-            async_[i] = registry_.runsAsync(phase_, begin_ + i) ? 1 : 0;
+            async_[i] = steps_.async(i) ? 1 : 0;
             asyncCount += async_[i];
             for (std::size_t j = 0; j < i; ++j) {
-                if (registry_.ordered(begin_ + i, begin_ + j)) dependencies_[i].push_back(j);
+                if (steps_.waitsFor(i, j)) dependencies_[i].push_back(j);
             }
         }
         for (std::size_t i = size_; i-- > 0;) {
@@ -99,7 +91,7 @@ public:
                 threads_.emplace_back([this, i] { runAsync(i); });
             } catch (...) {  // std::system_error: no thread was created
                 // Recorded like a call that threw, so that timings() shows the failure.
-                registry_.record(phase_, *registry_.components_[begin_ + i], std::chrono::steady_clock::now(), true);
+                registry_.record(phase_, steps_.name(i), std::chrono::steady_clock::now(), true);
                 finish(i, std::current_exception());
                 break;
             }
@@ -144,7 +136,7 @@ private:
     void execute(std::size_t i) {
         std::exception_ptr error;
         try {
-            registry_.runOne(phase_, begin_ + i);
+            steps_.run(i);
         } catch (...) {
             error = std::current_exception();
         }
@@ -192,7 +184,7 @@ private:
 
     Registry& registry_;
     const Phase phase_;
-    const std::size_t begin_;
+    Steps& steps_;
     const std::size_t size_;
     std::vector<unsigned char> async_;       // constant after construction
     std::vector<unsigned char> feedsAsync_;  // constant after construction
@@ -207,80 +199,74 @@ private:
     bool failed_ = false;
 };
 
-inline bool Registry::runsAsync(Phase phase, std::size_t i) const noexcept {
-    const ComponentBase& c = *components_[i];
-    return phase == Phase::init ? c.asyncInit_ : c.asyncStart_;
-}
-
-inline void Registry::runOne(Phase phase, std::size_t i) {
-    ComponentBase& c = *components_[i];
-    if (phase == Phase::init) {
-        c.checkDependencies();
-        timed(Phase::init, c, &ComponentBase::init);
-        c.state_ = ComponentBase::State::initialized;
-    } else {
-        timed(Phase::start, c, &ComponentBase::start);
-        c.state_ = ComponentBase::State::started;
+inline void Registry::runSteps(Phase phase, Steps& steps) {
+    bool async = false;
+    if (anyAsync()) {
+        for (std::size_t i = 0; i < steps.size(); ++i) async = async || steps.async(i);
     }
-}
-
-inline void Registry::runPhase(Phase phase, std::size_t begin) {
-    bool anyAsync = false;
-    if (ordered_ != nullptr && async_) {
-        for (std::size_t i = begin; i < components_.size(); ++i) anyAsync = anyAsync || runsAsync(phase, i);
-    }
-    if (!anyAsync) {  // everything on the calling thread, in init order
-        for (std::size_t i = begin; i < components_.size(); ++i) runOne(phase, i);
+    if (!async) {  // everything on the calling thread, in init order
+        for (std::size_t i = 0; i < steps.size(); ++i) steps.run(i);
         return;
     }
-    Schedule schedule(*this, phase, begin);
+    Schedule schedule(*this, phase, steps);
     schedule.run();
 }
 
-inline void Registry::init() {
-    if (state_ != State::building) throw Error("keel: init() can be called only once per App");
-    timings_.reserve(4 * (capacity_ > components_.size() ? capacity_ : components_.size()));  // see timed()
-    state_ = State::initializing;
-    try {
-        runPhase(Phase::init, 0);
-        if (lateStage_ != nullptr) {  // keel::Boot<...> is up: the choices, then the rest
-            const std::size_t first = components_.size();
-            lateStage_(lateContext_);
-            runPhase(Phase::init, first);
+// start() of every constructed component.
+class Registry::StartSteps final : public Steps {
+public:
+    explicit StartSteps(Registry& registry) : registry_(registry) {
+        built_.reserve(registry.components_.size());
+        for (std::size_t k = 0; k < registry.components_.size(); ++k) {
+            if (registry.components_[k] != nullptr) built_.push_back(k);
         }
-    } catch (...) {
-        state_ = State::failed;
-        deinitAll();  // roll back what was initialized, then report the init() failure
-        throw;
     }
-    state_ = State::initialized;
+    std::size_t size() const noexcept override { return built_.size(); }
+    bool async(std::size_t i) const noexcept override { return startsAsync(*registry_.components_[built_[i]]); }
+    bool waitsFor(std::size_t i, std::size_t j) const noexcept override {
+        return registry_.ordered(built_[i], built_[j]);
+    }
+    std::string_view name(std::size_t i) const noexcept override { return registry_.components_[built_[i]]->componentName(); }
+    void run(std::size_t i) override { registry_.startOne(*registry_.components_[built_[i]]); }
+
+private:
+    Registry& registry_;
+    std::vector<std::size_t> built_;  // positions
+};
+
+inline void Registry::startOne(ComponentBase& c) {
+    const auto begin = std::chrono::steady_clock::now();
+    try {
+        c.start();
+    } catch (...) {
+        record(Phase::start, c.name_, begin, true);
+        throw;  // unchanged
+    }
+    record(Phase::start, c.name_, begin, false);
+    c.state_ = ComponentBase::State::started;
 }
 
 inline void Registry::start() {
     switch (state_.load()) {
-        case State::initialized:
+        case State::ready:
             break;
-        case State::building:
-            throw Error("keel: start() called before init()");
-        case State::initializing:
-            throw Error("keel: start() called before init() returned");
+        case State::constructing:
+            throw Error("keel: start() called before the App was constructed");
         case State::starting:
             throw Error("keel: start() called while start() runs");
         case State::started:
         case State::stopped:
             throw Error("keel: start() can be called only once per App (no restart after stop())");
         case State::failed:
-            throw Error("keel: start() after a failed init() or start()");
-        case State::deinitialized:
-            throw Error("keel: start() called after deinit()");
+            throw Error("keel: start() after a failed start()");
     }
     state_ = State::starting;
     try {
-        runPhase(Phase::start, 0);
+        StartSteps steps(*this);
+        runSteps(Phase::start, steps);
     } catch (...) {
         state_ = State::failed;
-        stopAll();  // roll back what was started, then everything initialized
-        deinitAll();
+        stopAll();  // roll back what was started; the App's destructor destroys the components
         throw;
     }
     state_ = State::started;
@@ -290,13 +276,6 @@ inline void Registry::stop() noexcept {
     if (state_ != State::started) return;
     state_ = State::stopped;
     stopAll();
-}
-
-inline void Registry::deinit() noexcept {
-    stop();
-    if (state_ != State::initialized && state_ != State::stopped) return;
-    state_ = State::deinitialized;
-    deinitAll();
 }
 
 }  // namespace detail
