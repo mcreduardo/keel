@@ -7,8 +7,9 @@ of the existing markers.
 
 ## Running until SIGINT or SIGTERM
 
-A service runs until it is told to stop. `run(fn)` does `init()` and `start()`, calls `fn`,
-and runs `stop()` and `deinit()` **after `fn` returns**. So `fn` waits for the signal:
+A service runs until it is told to stop. `run(fn)` does `start()`, calls `fn`, and runs
+`stop()` **after `fn` returns**; the components are destroyed with the App. So `fn` waits
+for the signal:
 
 ```cpp
 #include <atomic>
@@ -53,7 +54,10 @@ struct RearImu { static constexpr std::uint8_t address = 0x69; };
 
 template <class Position>
 class Mpu6050 : public keel::Component<Bus>, public keel::Provides<Sensor>, public Sensor {
-    void init() override { open(Position::address); }
+public:
+    Mpu6050() { open(Position::address); }
+
+private:
     void open(std::uint8_t address);
 };
 
@@ -131,10 +135,9 @@ own thread in `start()` and joins it in `stop()`:
 
 ```cpp
 class Poller : public keel::Component<Device, Logger> {
-    void init() override { device_ = &getComponent<Device>(); }
     void start() override {
         thread_ = std::jthread([this](std::stop_token stop) {
-            while (!stop.stop_requested()) device_->poll();
+            while (!stop.stop_requested()) device_.poll();
         });
     }
     void stop() noexcept override {
@@ -142,13 +145,56 @@ class Poller : public keel::Component<Device, Logger> {
         thread_.join();  // before Device is stopped: the thread may still use it until here
     }
 
-    Device* device_ = nullptr;
+    Device& device_ = getComponent<Device>();
     std::jthread thread_;
 };
 ```
 
 Joining in `stop()` keeps the thread's use of `Device` safe: `stop()` runs before any of
-the component's dependencies is stopped or deinitialized.
+the component's dependencies is stopped or destroyed.
+
+## Callbacks into a dependent
+
+A provider that calls back into the components using it (an event source, a timer, a
+cycle broken by a callback) hands out a subscription object whose destructor unsubscribes.
+The dependent keeps it as a member:
+
+```cpp
+class Ticker : public keel::Component<> {
+public:
+    class Subscription {
+    public:
+        Subscription(Ticker& ticker, int id) : ticker_(ticker), id_(id) {}
+        Subscription(const Subscription&) = delete;
+        Subscription& operator=(const Subscription&) = delete;
+        ~Subscription() { ticker_.callbacks_.erase(id_); }
+
+    private:
+        Ticker& ticker_;
+        int id_;
+    };
+
+    [[nodiscard]] Subscription subscribe(std::function<void()> fn) {
+        callbacks_.emplace(nextId_, std::move(fn));
+        return Subscription(*this, nextId_++);
+    }
+
+private:
+    std::map<int, std::function<void()>> callbacks_;  // called from start() to stop()
+    int nextId_ = 0;
+};
+
+class Display : public keel::Component<Ticker> {
+    void refresh();
+    Ticker::Subscription subscription_ = getComponent<Ticker>().subscribe([this] { refresh(); });
+};
+```
+
+The `Ticker` is constructed before the `Display` and destroyed after it, so the
+subscription can always unsubscribe, and the `Ticker` never calls a destroyed `Display`.
+The `Ticker`'s activity ends in its `stop()`, before any destructor runs, so the destructor
+doesn't race with a callback. The callback can still run between the `Display`'s `stop()`
+and the `Ticker`'s; if that matters, have the callback check a flag that `stop()` clears.
 
 ## Hot paths without virtual calls
 
@@ -163,7 +209,7 @@ using Live = keel::App<Common, ExchangeGateway, Strategy<ExchangeGateway>>;
 using Replay = keel::App<Common, SimulatedExchange, Strategy<SimulatedExchange>>;
 ```
 
-Each instantiation is checked by its own composition. And resolve dependencies in `init()`:
+Each instantiation is checked by its own composition. And resolve dependencies once, in the constructor:
 a lookup on every call would cost more than the virtual call.
 
 ## Build variants and subcommands

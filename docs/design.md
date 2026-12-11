@@ -37,10 +37,10 @@ spreads through the codebase. keel is built to avoid each:
 | Mistakes show up at startup or on first use | Missing, ambiguous and cyclic dependencies don't compile, and the error names the types; nothing may require a component that exists only when configuration picks it |
 | Ownership and lifetimes are unclear (scopes, transients) | The App owns every component, one instance each, for the life of the application |
 | Interfaces and factories for everything | Meant for coarse components; plain C++ inside, interfaces only where you want to swap |
-| Runtime reflection, RTTI, heap per object | No RTTI; components are stored inside the App; a dependency is looked up once, in `init()`, through a map keyed by a per-type address |
+| Runtime reflection, RTTI, heap per object | No RTTI; components are stored inside the App; a dependency is looked up once, in the constructor, through a map keyed by a per-type address |
 
 What keel adds: **lifecycle and order**. Startup and
-shutdown in dependency order, a staged lifecycle (`init`/`start`/`stop`/`deinit`), rollback
+shutdown in dependency order, a staged lifecycle (construct, start, stop, destroy), rollback
 of a failed startup, runtime decisions inside a checked composition, and a graph you can
 inspect.
 
@@ -117,11 +117,11 @@ breaks them, at compile time wherever possible.
 
 8. **Fail loudly, roll back cleanly.** Errors are exceptions. A failed startup undoes
    exactly what was done, in reverse, and your exception arrives unchanged. Shutdown can't
-   fail: `stop()` and `deinit()` are `noexcept`.
+   fail: `stop()` and destructors are `noexcept`.
 
 9. **Single-threaded unless a component says otherwise.** Concurrency is opt-in per
    component (`AsyncInit`, `AsyncStart`). Dependency order holds either way, and
-   `disableAsyncForDebugging()` turns it off.
+   `keel::disableAsyncForDebugging` turns it off.
 
 10. **No magic.** No macros to write, no RTTI, no code generation, no registration side
     effects. The component headers and the composition root are the whole story.
@@ -129,12 +129,28 @@ breaks them, at compile time wherever possible.
 11. **Coarse components, plain C++ inside.** keel structures the application; it doesn't
     tell you how to write a component.
 
+## Why the constructor is init
+
+Earlier versions had four hooks: `init()` and `deinit()` around `start()` and `stop()`.
+Every component was constructed first, with no access to its dependencies, then
+initialized in dependency order. That split came from the pattern keel grew out of, where
+dependencies are resolved at runtime, after every object exists. keel knows the order at
+compile time, so it can construct each component after its dependencies. A dependency then
+exists when the constructor runs, and the constructor can do what `init()` did: references
+can be members, set in their initializers, and a half-initialized state between
+construction and `init()` no longer exists. The destructor took over `deinit()` the same way.
+
+`start()` and `stop()` stay because they are a barrier across the whole application:
+nothing starts until everything is constructed, and everything stops before anything is
+destroyed. A component's threads and callbacks can't reach a component that isn't there yet
+or is already gone.
+
 ## Why choices are made before building
 
 Earlier versions let configuration switch components off after the whole composition was
 built: a `keel::Conditional` base with an `enabled()` hook, and `keel::Alternative<I>` for
 several implementations of which one is enabled. That composed everything. A disabled
-alternative's dependencies were still constructed and initialized: a disabled HTTP
+alternative's dependencies were still constructed: a disabled HTTP
 exporter didn't stop its TLS context from loading a certificate. Keeping that off meant
 making the dependency conditional too, which then forced `Optional<>` on the alternative
 and a second `enabled()` that had to agree with the first.
@@ -145,8 +161,8 @@ reason. Options are plain components, the decision is one function, and an optio
 picked is never constructed.
 
 Two things were considered and left out. keel could infer the boot components from the
-parameters of `choose()`, but then some components would be constructed after others are
-initialized with nothing in the composition root saying which; `keel::Boot<...>` writes it
+parameters of `choose()`, but then some components would be constructed before the
+choices and others after, with nothing in the composition root saying which; `keel::Boot<...>` writes it
 down. And keel could drop components that only an option not picked needs, even when they
 are in the main list; that is convenient, but something listed could then be missing, and
 seeing why would take knowing the rule. Listing a component means it is there.

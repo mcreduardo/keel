@@ -9,6 +9,38 @@ may change the API.
 
 ### Changed (breaking)
 
+- **The constructor is init, the destructor is deinit.** Components have no `init()` and
+  `deinit()` hooks any more: keel constructs each component after its dependencies and
+  destroys it before them, so `getComponent<T>()`, `findComponent<T>()` and `getAll<I>()`
+  work from the constructor (member initializers included) to the destructor. `start()` and
+  `stop() noexcept` remain. To port a component, move the body of `init()` into the
+  constructor (or into member initializers: `Logger& log_ = getComponent<Logger>();`) and
+  the body of `deinit()` into the destructor. A leftover `init()` without `override`
+  compiles and is never called; with `override` it is a compile error.
+- The App's constructor constructs every component, in dependency order (with choices:
+  `keel::Boot<...>`, then each `choose()`, then the rest). If a constructor throws, the
+  components already constructed are destroyed in reverse order and the exception leaves
+  the App's constructor unchanged. The App's destructor stops it if it is started, then
+  destroys the components in reverse order.
+- Removed from `App`: `init()` (construct the App instead; for later construction, use
+  `std::optional<App>` and `emplace`), `deinit()` (destroy the App), and
+  `disableAsyncForDebugging()` (pass the tag `keel::disableAsyncForDebugging` as the first
+  argument of the App's constructor or of `keel::compose`, or after `fn` in `keel::run`).
+- `app.run(fn)` is `start()`, `fn`, `stop()`; the components are destroyed with the App.
+  `keel::run<App>(fn, args...)` constructs, runs and destroys the App, and returns `fn`'s
+  result by value.
+- After a failed `start()`, the started components are stopped in reverse order and every
+  component stays constructed until the App is destroyed. `start()` can't be called again.
+- `keel::AsyncInit` runs the component's constructor on a thread of its own.
+  `keel::AsyncStart` is unchanged.
+- `keel::Phase` keeps `init`, `start`, `stop` and `deinit`: `init` times a constructor,
+  `deinit` a destructor. Destructor timings are recorded only while the App is destroyed,
+  so `timings()` read while the App exists shows `init`, `start` and `stop`.
+- `App::getComponent<T>()` works as soon as the App is constructed; it throws only for a
+  component of an option that wasn't picked.
+- A lookup in a component that an App didn't construct (a unit test that constructs it
+  directly) throws `keel::Error` (`... called on a component that an App didn't construct`).
+- A component whose destructor is `noexcept(false)` is a compile error.
 - `keel::Conditional`, `keel::Alternative<I>` and `enabled()` are removed, replaced by
   `keel::Boot<...>` and `keel::Choice<...>`: configuration picks options before they are
   built, instead of switching components off after everything was built. A component that
@@ -19,12 +51,10 @@ may change the API.
   `AlternativeNotConditional`, `ProvidesAndAlternative`, `RunTargetConditional`. The
   runtime errors about disabled components and alternatives are gone.
 - Components are constructed explicitly, one slot each, instead of as base subobjects. An App
-  with choices constructs only its `keel::Boot<...>` components; `init()` builds the rest,
-  after the choices, keeping the constructor arguments until then (lvalues by reference,
-  rvalues by value). Before `init()`, `App::getComponent<T>()` on such an App throws for
-  anything outside `keel::Boot<...>`.
+  with choices constructs its `keel::Boot<...>` components, makes the choices, then
+  constructs the rest, all in its constructor.
 - `initOrder()` lists every component that may exist, options included; `toDot()` marks
-  `boot`, `option of C` and, after `init()`, `(not picked)`.
+  `boot`, `option of C` and `(not picked)`.
 - `examples/compile_errors.cpp` has 38 cases, renumbered.
 
 ### Added

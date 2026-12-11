@@ -47,17 +47,16 @@ private:
 // Greeter uses Config: the dependency is listed in its base class.
 class Greeter : public keel::Component<Config> {
 public:
-    void greet() const { std::printf("hello, %s\n", config_->name().c_str()); }
+    void greet() const { std::printf("hello, %s\n", config_.name().c_str()); }
 
 private:
-    void init() override { config_ = &getComponent<Config>(); }  // dependencies are ready from init() on
-    const Config* config_ = nullptr;
+    const Config& config_ = getComponent<Config>();  // Config is constructed before Greeter
 };
 
 int main(int argc, char** argv) {
     // The composition root: every component, in any order. Checked at compile time.
     auto app = keel::compose<Greeter, Config>(argc, argv);
-    app.run(&Greeter::greet);  // init, start, greet(), stop, deinit
+    app.run(&Greeter::greet);  // start, greet(), stop; the components are destroyed with app
 }
 ```
 
@@ -73,7 +72,7 @@ error: static assertion failed due to requirement 'fixed<keel::detail::MissingDe
 keel: missing dependency: the Component in MissingDependency<Component, Dependency> needs Dependency, and
 no composed component is or provides it.
 ...
-hello.cpp:28:16: note: in instantiation of template class 'keel::App<Greeter>' requested here
+hello.cpp:27:16: note: in instantiation of template class 'keel::App<Greeter>' requested here
 ```
 
 `MissingDependency<Greeter, Config>`: Greeter needs Config. The requirement names the
@@ -92,25 +91,24 @@ match the declaration.
 
 ```cpp
 class HttpServer : public keel::Component<Router, Logger, keel::Optional<Metrics>, keel::After<Migrations>> {
-    void init() override {
-        router_ = &getComponent<Router>();     // Router&: always there
-        metrics_ = findComponent<Metrics>();   // Metrics*: nullptr if not composed
-    }
-    Router* router_ = nullptr;
-    Metrics* metrics_ = nullptr;
+    Router& router_ = getComponent<Router>();       // Router&: always there
+    Metrics* metrics_ = findComponent<Metrics>();   // Metrics*: nullptr if not composed
 };
 ```
 
-**The order is derived, and the lifecycle is staged.** `init()` and `start()` in dependency
-order, `stop()` and `deinit()` in reverse. A failed startup rolls back what was done and
-rethrows your exception. Shutdown can't throw.
+**The order is derived, and the lifecycle is staged.** Construction and `start()` in
+dependency order, `stop()` and destruction in reverse. A failed startup rolls back what was
+done and rethrows your exception. Shutdown can't throw.
 
 ```cpp
 class Database : public keel::Component<Config, Logger> {
-    void init() override;             // connect; throw to abort startup
-    void start() override;            // after every component's init()
+public:
+    Database();                       // connect; throw to abort startup
+    ~Database();                      // disconnect; the Logger is still there
+
+private:
+    void start() override;            // after every component is constructed
     void stop() noexcept override;    // after everything that uses the Database has stopped
-    void deinit() noexcept override;  // disconnect; the Logger is still there
 };
 ```
 
@@ -129,8 +127,8 @@ And more:
 |---|---|
 | [Decisions at runtime](docs/runtime-decisions.md) | configuration picks options before they are built: `keel::Boot<...>` comes up first, each `keel::Choice<...>` picks one option, and only that is built; requiring what may not be built doesn't compile |
 | [Bundles and guards](docs/composition.md) | name groups of components, compose variants, check every variant on every build (`keel::requireValid`) |
-| [Async startup](docs/async.md) | a slow `init()` or `start()` runs on a thread of its own (base classes `keel::AsyncInit`, `keel::AsyncStart`), opt-in |
-| [Introspection](docs/inspection-and-testing.md) | the init order at compile time, timings of every lifecycle call, the graph for Graphviz |
+| [Async startup](docs/async.md) | a slow constructor or `start()` runs on a thread of its own (base classes `keel::AsyncInit`, `keel::AsyncStart`), opt-in |
+| [Introspection](docs/inspection-and-testing.md) | the construction order at compile time, timings of every lifecycle step, the graph for Graphviz |
 
 **Compile time.** keel's test with 150 components (up to five dependencies each) compiles
 in about 1 s on top of the standard headers (Apple clang 17, `-O0`, Apple M1).
@@ -142,13 +140,13 @@ in about 1 s on top of the standard headers (Apple clang 17, `-O0`, Apple M1).
 | [Getting started](docs/getting-started.md) | installation, a complete program, components, `getComponent`, the composition root |
 | [A whole application](docs/walkthrough.md) | one program that uses the main features, step by step |
 | [Dependencies and interfaces](docs/dependencies.md) | required, `Optional`, `After`, `Provides`, `All`, `Optional<All>`, `After<All>` |
-| [Lifecycle](docs/lifecycle.md) | `init` / `start` / `stop` / `deinit`, guarantees, failures and rollback, `run` |
+| [Lifecycle](docs/lifecycle.md) | constructor, `start`, `stop`, destructor, guarantees, failures and rollback, `run` |
 | [Composing an application](docs/composition.md) | `compose`, `App`, constructor arguments, `Bundle`, several compositions |
 | [Decisions at runtime](docs/runtime-decisions.md) | choosing an implementation (a factory, or `Boot` and `Choice`), turning a feature off |
-| [Async startup](docs/async.md) | `AsyncInit`, `AsyncStart`, scheduling, thread safety, `disableAsyncForDebugging` |
-| [Inspecting and testing](docs/inspection-and-testing.md) | `requireValid`, `isValid`, init order, timings, the DOT graph, testing with fakes |
+| [Async startup](docs/async.md) | `AsyncInit`, `AsyncStart`, scheduling, thread safety, `keel::disableAsyncForDebugging` |
+| [Inspecting and testing](docs/inspection-and-testing.md) | `requireValid`, `isValid`, construction order, timings, the DOT graph, testing with fakes |
 | [Errors](docs/errors.md) | every compile-time diagnostic with its fix, and every runtime `keel::Error` |
-| [Patterns](docs/patterns.md) | shutdown on a signal, several instances of a class, role interfaces, null objects, fakes |
+| [Patterns](docs/patterns.md) | shutdown on a signal, several instances of a class, role interfaces, null objects, fakes, callbacks into a dependent |
 | [Reference](docs/reference.md) | API, guarantees, platform notes, limitations |
 | [Why keel](docs/design.md) | the problem, what keel is not, other C++ libraries, the core rules |
 
@@ -161,9 +159,9 @@ top; the CMake build compiles all of them and runs them as tests.
 |---|---|
 | [`compose.cpp`](examples/compose.cpp) | components, `getComponent`, `Optional`, the composition root |
 | [`interfaces.cpp`](examples/interfaces.cpp) | `Provides`, `All`, `Optional<All>`, build variants, a test with fakes |
-| [`lifecycle.cpp`](examples/lifecycle.cpp) | `init`/`start`/`stop`/`deinit`, `After`, `run`, rollback of a failed start |
+| [`lifecycle.cpp`](examples/lifecycle.cpp) | constructor, `start`/`stop`, destructor, `After`, `run`, rollback of a failed start |
 | [`runtime_choices.cpp`](examples/runtime_choices.cpp) | a factory component, `Boot`, `Choice`, `None`, `keel::run` with a member function |
-| [`async.cpp`](examples/async.cpp) | `AsyncInit`, `AsyncStart`, `disableAsyncForDebugging()` |
+| [`async.cpp`](examples/async.cpp) | `AsyncInit`, `AsyncStart`, `keel::disableAsyncForDebugging` |
 | [`introspection.cpp`](examples/introspection.cpp) | `initOrder()`, `timings()`, `toDot()` |
 | [`bundles.cpp`](examples/bundles.cpp) | `Bundle`, several compositions, `requireValid`, `isValid` |
 | [`telemetryd.cpp`](examples/telemetryd.cpp) | a small telemetry agent: seven components, no god class |

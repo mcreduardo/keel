@@ -27,7 +27,7 @@ What a component is goes in its other base classes:
 | | |
 |---|---|
 | `public keel::Provides<I>` | implements the interface `I` (derive from `I` publicly too); one per interface. Checked only for an `I` something refers to |
-| `public keel::AsyncInit` | `init()` on a thread of its own |
+| `public keel::AsyncInit` | its constructor on a thread of its own |
 | `public keel::AsyncStart` | `start()` on a thread of its own |
 
 The listed types may be incomplete in the component's header. Details:
@@ -46,26 +46,28 @@ list `Optional<T>`, `After<T>`, `Optional<All<I>>` or `After<All<I>>`. Details:
 | `T* findComponent<T>() const` | an optional dependency, or `nullptr` (protected) |
 | `std::vector<I*> getAll<I>() const` | the providers of `I` that were built, in init order (protected) |
 | `std::string_view componentName() const noexcept` | this component's name (public) |
-| `virtual void init()`, `virtual void start()` | lifecycle hooks, may throw (default: nothing) |
-| `virtual void stop() noexcept`, `virtual void deinit() noexcept` | lifecycle hooks, must not throw (default: nothing) |
+| `virtual void start()` | lifecycle hook, may throw (default: nothing) |
+| `virtual void stop() noexcept` | lifecycle hook, must not throw (default: nothing) |
 
-The accessors work from `init()` on, until the component's own
-`deinit()` has run. `componentName()` is empty until the component is part of an App (in
-its constructor, for instance). Details: [Lifecycle](lifecycle.md).
+The constructor initializes the component and the destructor releases it. The accessors
+work from the constructor (member initializers included) to the destructor; in a component
+an App didn't construct, they throw `keel::Error` and `componentName()` is empty. Details:
+[Lifecycle](lifecycle.md).
 
 ### Composing
 
 | | |
 |---|---|
 | `keel::compose<Cs...>(args...)` | returns a `keel::App<Cs...>`; `args` go to every component constructible from them |
+| `keel::disableAsyncForDebugging` | first argument of `compose` or the `App` constructor: everything on the calling thread, in init order |
 | `keel::App<Cs...>` | the composed application (`Cs` may include bundles); not copyable or movable |
 | `keel::Bundle<Cs...>` | a named group of components |
-| `keel::Boot<Cs...>` | listed in `App<...>`: components built and initialized before any choice; each is read by some `choose()` |
+| `keel::Boot<Cs...>` | listed in `App<...>`: components constructed before any choice; each is read by some `choose()` |
 | `keel::Choice<Options...>` | base class of a decision, listed in `App<...>`: defines `static Pick choose(const T&...)` (each `T` a boot component) returning `pick<Option>()`; only the option picked is built |
 | `keel::None` | the empty option of a choice |
 | `keel::requireValid<Cs...>` | `true`, or the compile error `compose<Cs...>` would give |
 | `keel::isValid<Cs...>` | `true` or `false`, never a compile error |
-| `keel::run<AppType>(fn, args...)` | constructs `AppType(args...)`, calls `run(fn)`, returns its result by value |
+| `keel::run<AppType>(fn, args...)` | constructs `AppType(args...)`, calls `run(fn)`, destroys it, returns the result by value |
 
 Details: [Composing an application](composition.md).
 
@@ -73,15 +75,14 @@ Details: [Composing an application](composition.md).
 
 | | |
 |---|---|
-| `void init()` | `init()` in init order; with choices: `keel::Boot<...>`, the choices, then the rest is built and initialized; once |
-| `void start()` | `start()` in init order; once, after a successful `init()` |
+| constructor `(args...)` | constructs every component in init order; with choices: `keel::Boot<...>`, the choices, then the rest. On a throw, destroys those constructed, in reverse |
+| destructor | stops if started, then destroys every component in reverse order |
+| `void start()` | `start()` in init order; once |
 | `void stop() noexcept` | `stop()` in reverse order, if started |
-| `void deinit() noexcept` | stops if needed, then `deinit()` in reverse order; also run by the destructor |
-| `decltype(auto) run(fn)` | init, start, `fn`, stop, deinit; returns `fn`'s result. `fn`: no arguments, the App, or `&C::f` |
-| `T& getComponent<T>()` | a component, or the one provider of an interface (before `init()` too, except, with choices, what isn't in `keel::Boot<...>`; throws for an option not picked) |
-| `void disableAsyncForDebugging()` | run async components on the calling thread, in init order (for debugging); before `init()` |
+| `decltype(auto) run(fn)` | start, `fn`, stop; returns `fn`'s result. `fn`: no arguments, the App, or `&C::f` |
+| `T& getComponent<T>()` | a component, or the one provider of an interface (throws for an option not picked) |
 | `static constexpr std::array<std::string_view, N> initOrder()` | component names in init order (every option's included) |
-| `std::span<const keel::Timing> timings() const` | one entry per lifecycle call that ran |
+| `std::span<const keel::Timing> timings() const` | one entry per lifecycle step that ran (constructor, `start()`, `stop()`, destructor) |
 | `std::string toDot() const` | the dependency graph in Graphviz DOT format |
 
 Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-testing.md).
@@ -92,28 +93,29 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
 |---|---|
 | `keel::Error` | composition and usage errors at runtime (derives from `std::logic_error`); see [Errors](errors.md) |
 | `keel::Timing` | `{std::string_view component; keel::Phase phase; std::chrono::nanoseconds duration; bool failed;}` |
-| `keel::Phase`, `keel::toString(Phase)` | `init`, `start`, `stop`, `deinit` |
+| `keel::Phase`, `keel::toString(Phase)` | `init` (the constructor), `start`, `stop`, `deinit` (the destructor) |
 | `keel::typeName<T>()` | the name keel uses for `T`, as in `initOrder()` and `Timing::component` |
 
 ## Guarantees at a glance
 
 - A component type exists **once** per application.
-- A component can reach only what it **declared**, and only from `init()` on.
+- A component can reach only what it **declared**, from its constructor to its destructor.
 - What a component **requires** is always there: a missing provider, or one that exists
   only when some option is picked, doesn't compile. A choice picks exactly one option.
-- **Construction, init and start** follow dependency order; **stop, deinit and
-  destruction** follow the reverse.
-- `start()` runs only after **every** component's `init()`.
-- A failed `init()` or `start()` rolls back what was done, in reverse, and rethrows the
-  exception unchanged. `stop()` and `deinit()` can't throw.
+- **Construction and start** follow dependency order; **stop and destruction** follow the
+  reverse.
+- `start()` runs only after **every** component is constructed; destruction only after
+  every component has stopped.
+- A failed constructor or `start()` rolls back what was done, in reverse, and rethrows the
+  exception unchanged. `stop()` and destructors can't throw.
 - `getAll<I>()` lists the providers built, in init order; it is never empty for `All<I>`.
 - Everything runs on the calling thread unless a component derives from `AsyncInit` or
   `AsyncStart`. Then components with no dependency path between them may run at the same
-  time, and `stop()`/`deinit()` still run on the calling thread.
+  time, and `stop()` and destruction still run on the calling thread.
 - No RTTI. A type's identity is the address of a per-type variable; lookups go through a
   hash map. A lookup that succeeds doesn't allocate (`getAll<I>()` allocates only the vector
   it returns); error messages are built only when it throws. Still, components resolve their
-  dependencies in `init()`, so there is no lookup on the hot path.
+  dependencies once, in the constructor, so there is no lookup on the hot path.
 
 ## Requirements and platform notes
 
@@ -144,8 +146,7 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
 - **The set of components is fixed at compile time.** Configuration can pick among options
   (`keel::Choice<...>`), and `main()` can choose between compositions. Components known only at runtime, such as plugins loaded
   from a configuration file, are not supported.
-- **Constructor arguments go to every component that accepts them,** and are kept until
-  `init()` in an App with choices (lvalues by reference). A near miss (an
+- **Constructor arguments go to every component that accepts them.** A near miss (an
   ambiguous constructor, one that takes only some of the arguments, a move-only argument)
   silently falls back to the default constructor. Give components distinctive parameter
   types, such as a settings struct.
@@ -165,5 +166,5 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
   `run(&I::f)` refers to. Otherwise it isn't checked (`NotDerivedFromInterface`,
   `InaccessibleBase`) and `toDot()`
   doesn't show it.
-- `getAll<I>()` returns a new vector per call (call it in `init()`), and the composition
+- `getAll<I>()` returns a new vector per call (call it in the constructor), and the composition
   root has no `getAll`.

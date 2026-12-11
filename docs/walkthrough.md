@@ -51,11 +51,9 @@ private:
 
 class Logger : public keel::Component<Config> {
 public:
+    Logger() { info("logger up"); }
+    ~Logger() { info("logger down"); }  // the last to go
     void info(const std::string& message) const { std::printf("[info] %s\n", message.c_str()); }
-
-private:
-    void init() override { info("logger up"); }
-    void deinit() noexcept override { info("logger down"); }  // the last to go
 };
 ```
 
@@ -85,26 +83,23 @@ struct MetricsChoice : keel::Choice<Metrics, keel::None> {
 
 class Database : public keel::Component<Logger, keel::Optional<Metrics>> {
 public:
+    Database() { logger_.info(metrics_ != nullptr ? "db connected (with metrics)" : "db connected"); }
+    ~Database() { logger_.info("db disconnected"); }
+
     void query(const std::string& sql) {
         if (metrics_ != nullptr) metrics_->count();
-        logger_->info("db: " + sql);
+        logger_.info("db: " + sql);
     }
 
 private:
-    void init() override {
-        logger_ = &getComponent<Logger>();
-        metrics_ = findComponent<Metrics>();  // nullptr: not picked
-        logger_->info(metrics_ != nullptr ? "db connected (with metrics)" : "db connected");
-    }
-    void deinit() noexcept override { logger_->info("db disconnected"); }
-
-    const Logger* logger_ = nullptr;
-    Metrics* metrics_ = nullptr;
+    const Logger& logger_ = getComponent<Logger>();
+    Metrics* metrics_ = findComponent<Metrics>();  // nullptr: not picked
 };
 
 // Nobody calls it; the server must only start after it ran (keel::After below).
 class Migrations : public keel::Component<Database> {
-    void init() override { getComponent<Database>().query("migrate schema"); }
+public:
+    Migrations() { getComponent<Database>().query("migrate schema"); }
 };
 ```
 
@@ -133,11 +128,10 @@ private:
 
 class DatabaseStorage : public keel::Component<Database>, public keel::Provides<Storage>, public Storage {
 public:
-    void put(const std::string& key, const std::string& value) override { database_->query("put " + key + "=" + value); }
+    void put(const std::string& key, const std::string& value) override { database_.query("put " + key + "=" + value); }
 
 private:
-    void init() override { database_ = &getComponent<Database>(); }
-    Database* database_ = nullptr;
+    Database& database_ = getComponent<Database>();
 };
 
 // Reads only Config, which keel::Boot<Config> brings up first (below).
@@ -160,30 +154,25 @@ struct StorageChoice : keel::Choice<MemoryStorage, DatabaseStorage> {
 class HttpServer : public keel::Component<Config, Logger, Storage, keel::After<Migrations>> {
 public:
     int serve() {
-        for (int i = 0; i < 3; ++i) storage_->put("request" + std::to_string(i), "ok");
-        logger_->info("served 3 requests");
+        for (int i = 0; i < 3; ++i) storage_.put("request" + std::to_string(i), "ok");
+        logger_.info("served 3 requests");
         return 0;
     }
 
 private:
-    void init() override {
-        logger_ = &getComponent<Logger>();
-        storage_ = &getComponent<Storage>();  // the one picked
-        port_ = getComponent<Config>().settings().port;
-    }
-    void start() override { logger_->info("listening on port " + std::to_string(port_)); }
-    void stop() noexcept override { logger_->info("stopped accepting"); }
+    void start() override { logger_.info("listening on port " + std::to_string(port_)); }
+    void stop() noexcept override { logger_.info("stopped accepting"); }
 
-    const Logger* logger_ = nullptr;
-    Storage* storage_ = nullptr;
-    int port_ = 0;
+    const Logger& logger_ = getComponent<Logger>();
+    Storage& storage_ = getComponent<Storage>();  // the one picked
+    int port_ = getComponent<Config>().settings().port;
 };
 ```
 
 ## The composition root
 
 The components in any order, grouped with a bundle, and `keel::Boot<Config>`: what the
-choices read, built and initialized first. The guard checks a variant this program doesn't
+choices read, constructed first. The guard checks a variant this program doesn't
 run (one without metrics at all), so it can't rot. See
 [Composing an application](composition.md).
 
@@ -195,7 +184,7 @@ static_assert(keel::requireValid<keel::Boot<Config>, HttpServer, Core, StorageCh
 static_assert(Service::initOrder()[0] == "Config");
 
 int main(int argc, char** argv) try {
-    Service app(argc, argv);
+    Service app(argc, argv);  // constructs every component
     const int exitCode = app.run([](Service& running) {
         const int code = running.getComponent<HttpServer>().serve();
         for (const keel::Timing& t : running.timings()) {

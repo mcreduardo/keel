@@ -18,10 +18,10 @@ it runs (`keel::AsyncInit`, `keel::AsyncStart`):
 | You derive from | Meaning | Effect |
 |---|---|---|
 | `public keel::Provides<I>` | This component **implements the interface `I`**. | others can depend on `I` |
-| `public keel::AsyncInit`, `public keel::AsyncStart` | Run this component's `init()` / `start()` on a thread of its own. | see [Async startup](async.md) |
+| `public keel::AsyncInit`, `public keel::AsyncStart` | Run this component's constructor / `start()` on a thread of its own. | see [Async startup](async.md) |
 
-"Comes first" means constructed and initialized before this component, and deinitialized
-and destroyed after it.
+"Comes first" means constructed (and started) before this component, and stopped and
+destroyed after it.
 
 **One entry per type.** `T`, `Optional<T>`, `After<T>`, `All<T>`, `Optional<All<T>>` and
 `After<All<T>>` all name `T`, so two of them in one list is an error. Each entry has
@@ -32,13 +32,12 @@ exactly one accessor, and the wrong one is a compile error that names the right 
 
 ```cpp
 class Router : public keel::Component<Database, Logger> {
-    void init() override { db_ = &getComponent<Database>(); }
-    Database* db_ = nullptr;
+    Database& db_ = getComponent<Database>();
 };
 ```
 
 `Database` must be composed (else `MissingDependency<Router, Database>`) and is
-initialized before `Router`. It can't be a component that exists only when some option of
+constructed before `Router`. It can't be a component that exists only when some option of
 a [choice](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building) is picked: that is a compile error, `NotInEveryRun<Router, Database,
 Choice>`. A required dependency is always there.
 
@@ -48,13 +47,10 @@ For a dependency the component can live without: metrics, tracing, a cache.
 
 ```cpp
 class HttpServer : public keel::Component<Router, keel::Optional<Metrics>> {
-    void init() override {
-        metrics_ = findComponent<Metrics>();  // nullptr if Metrics isn't composed
-    }
     void onRequest() {
         if (metrics_ != nullptr) metrics_->count("request");
     }
-    Metrics* metrics_ = nullptr;
+    Metrics* metrics_ = findComponent<Metrics>();  // nullptr if Metrics isn't composed
 };
 ```
 
@@ -69,11 +65,12 @@ migrations have run, but it never calls the migrations component:
 
 ```cpp
 class Migrations : public keel::Component<Database> {
-    void init() override;  // runs the schema migrations
+public:
+    Migrations();  // runs the schema migrations
 };
 
 class HttpServer : public keel::Component<Router, keel::After<Migrations>> {
-    void start() override;  // listen: only after Migrations::init() has run
+    void start() override;  // listen: only after the Migrations constructor has run
 };
 ```
 
@@ -105,8 +102,7 @@ public:
 };
 
 class Service : public keel::Component<Storage> {  // depends on the interface
-    void init() override { storage_ = &getComponent<Storage>(); }
-    Storage* storage_ = nullptr;
+    Storage& storage_ = getComponent<Storage>();
 };
 
 auto app = keel::compose<Service, DiskStorage, Config>();
@@ -192,14 +188,13 @@ class Database : public keel::Component<>, public keel::Provides<HealthCheck>, p
 class Cache : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck { /* ... */ };
 
 class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
-    void init() override { checks_ = getAll<HealthCheck>(); }
     bool allHealthy() const {
         for (const HealthCheck* check : checks_) {
             if (!check->healthy()) return false;
         }
         return true;
     }
-    std::vector<HealthCheck*> checks_;
+    std::vector<HealthCheck*> checks_ = getAll<HealthCheck>();
 };
 ```
 
@@ -211,17 +206,20 @@ class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
 
   ```cpp
   class PluginMenu : public keel::Component<keel::Optional<keel::All<Plugin>>> {
-      void init() override {
+  public:
+      PluginMenu() {
           for (Plugin* plugin : getAll<Plugin>()) addEntry(*plugin);  // may be empty
       }
+
+  private:
       void addEntry(Plugin&);
   };
   ```
 
-- `getAll<I>()` returns the providers built **in init order**: each after the ones it
-  depends on. A game loop that updates `All<System>` updates input before physics before
-  rendering, if that's how they depend on each other. It returns a new vector per call:
-  call it in `init()` and keep it.
+- `getAll<I>()` returns the providers built **in init order** (construction order): each
+  after the ones it depends on. A game loop that updates `All<System>` updates input before
+  physics before rendering, if that's how they depend on each other. It returns a new vector
+  per call: call it in the constructor and keep it.
 - Every provider comes before the component that lists the collection.
 - **A provider of `I` can't list a collection of `I`.** It would be in its own list, and
   come after itself: `DependencyCycle<TypeList<C>>`. The same goes for every entry on `I`

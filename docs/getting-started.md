@@ -50,37 +50,30 @@ private:
 // Logger uses Config: listed in its base class.
 class Logger : public keel::Component<Config> {
 public:
+    Logger() { info("logger ready"); }
+    ~Logger() { info("logger closing"); }
     void info(const std::string& message) const { std::printf("[info] %s\n", message.c_str()); }
-
-private:
-    void init() override { info("logger ready"); }
-    void deinit() noexcept override { info("logger closing"); }
 };
 
 // Greeter uses Config and Logger.
 class Greeter : public keel::Component<Config, Logger> {
 public:
     int greet() {
-        logger_->info("hello, " + config_->name());
+        logger_.info("hello, " + config_.name());
         return 0;
     }
 
 private:
-    void init() override {
-        // Dependencies are usable from init() on. Fetch them once and keep them.
-        config_ = &getComponent<Config>();
-        logger_ = &getComponent<Logger>();
-    }
-
-    const Config* config_ = nullptr;
-    const Logger* logger_ = nullptr;
+    // Dependencies are constructed before Greeter. Fetch them once and keep them.
+    const Config& config_ = getComponent<Config>();
+    const Logger& logger_ = getComponent<Logger>();
 };
 
 // The composition: every component of the application, in any order.
 using HelloApp = keel::App<Greeter, Logger, Config>;
 
 int main(int argc, char** argv) try {
-    // Construct, init, start, call Greeter::greet, stop, deinit.
+    // Construct, start, call Greeter::greet, stop, destroy.
     return keel::run<HelloApp>(&Greeter::greet, argc, argv);
 } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
@@ -98,14 +91,17 @@ $ c++ -std=c++20 -I path/to/keel hello.cpp -o hello && ./hello Ada
 Things to notice:
 
 - **The order in the list doesn't matter.** `Greeter` comes first in `App<Greeter, Logger,
-  Config>`, but keel constructs and initializes `Config`, then `Logger`, then `Greeter`,
-  and shuts down in reverse.
+  Config>`, but keel constructs `Config`, then `Logger`, then `Greeter`, and destroys
+  them in reverse.
 - **Undeclared dependencies don't compile.** If `Greeter` called `getComponent<Database>()`
   without listing `Database`, that line would be a compile error.
 - **Missing components don't compile.** Remove `Logger` from the list and the error is
   `MissingDependency<Greeter, Logger>`.
-- **`deinit()` is `noexcept`**, and so is `stop()`. Like a destructor, shutdown has nobody
-  to report a failure to; an override without `noexcept` doesn't compile.
+- **The constructor initializes, the destructor releases.** A component's dependencies
+  are usable in both: `Logger` still exists when `Greeter` is destroyed.
+- **Destructors are `noexcept`**, and so is `stop()`. Shutdown has nobody to report a
+  failure to; a `stop()` override without `noexcept`, or a destructor declared
+  `noexcept(false)`, doesn't compile.
 
 ## Components
 
@@ -114,7 +110,7 @@ A **component** is an object that:
 - **lives as long as the application**: created once at startup, destroyed at shutdown;
 - **owns some state or resource**: a file, a socket, threads, a device handle, parsed
   configuration;
-- **has a [lifecycle](lifecycle.md)**: `init()`, `start()`, `stop()`, `deinit()`;
+- **has a [lifecycle](lifecycle.md)**: constructor, `start()`, `stop()`, destructor;
 - **exists once per application.** There is one `Logger`, not many. (For several
   instances of one class, see [Patterns](patterns.md#several-instances-of-the-same-class).)
 
@@ -145,7 +141,8 @@ class Aggregator;
 class Logger;
 
 class Exporter : public keel::Component<Aggregator, Logger> {
-    void init() override;  // defined in exporter.cpp, which includes aggregator.hpp and logger.hpp
+public:
+    Exporter();  // defined in exporter.cpp, which includes aggregator.hpp and logger.hpp
 };
 ```
 
@@ -156,13 +153,9 @@ component's list**:
 
 ```cpp
 class Exporter : public keel::Component<Aggregator, Logger> {
-    void init() override {
-        aggregator_ = &getComponent<Aggregator>();  // OK
-        logger_ = &getComponent<Logger>();          // OK
-        getComponent<Database>();                   // compile error: Database isn't listed
-    }
-    Aggregator* aggregator_ = nullptr;
-    Logger* logger_ = nullptr;
+    Aggregator& aggregator_ = getComponent<Aggregator>();  // OK
+    Logger& logger_ = getComponent<Logger>();              // OK
+    Database& database_ = getComponent<Database>();        // compile error: Database isn't listed
 };
 ```
 
@@ -173,11 +166,12 @@ keel: getComponent<T>() requires T to be listed in this component's keel::Compon
 
 Rules:
 
-- **Dependencies are usable from `init()` on**, not in the constructor. Every component is constructed first, then
-  initialized in dependency order. `getComponent` from a constructor throws `keel::Error`.
-- **Fetch once, keep the pointer.** A lookup is a hash-map access plus lifecycle checks
-  (it doesn't allocate), so it isn't meant for a hot path. Resolve dependencies in
-  `init()` and store them.
+- **Dependencies are usable from the constructor to the destructor**, member initializers
+  included. keel constructs each component after its dependencies, and destroys it before
+  them.
+- **Fetch once, keep the reference.** A lookup is a hash-map access plus lifecycle checks
+  (it doesn't allocate), so it isn't meant for a hot path. Resolve dependencies in the
+  constructor or a member initializer and store them.
 - `getComponent` is `protected`. Code outside the component can't use it to reach into
   other components.
 
@@ -208,7 +202,7 @@ line of your code that composed the App.
 
 [Errors](errors.md) has every check, with an example and the fix for each.
 
-Then keel computes the **init order** from the dependency graph. The order of the list only
+Then keel computes the **init order**, the order of construction, from the dependency graph. The order of the list only
 breaks ties between components that don't depend on each other. More in
 [Composing an application](composition.md).
 
@@ -217,7 +211,7 @@ breaks ties between components that don't depend on each other. More in
 A few mistakes compile and do nothing, because a hook with the wrong signature is just
 another member function:
 
-- `void init(int)` (or `void start(int)`) is never called. With `override` it is a compile
+- `void start(int)`, or an `init()` left over from keel 0.2, is never called. With `override` it is a compile
   error instead. **Write `override` on every hook**, and let the compiler
   remind you: `-Wsuggest-override` (Clang and GCC) warns about a hook written without it,
   and Clang's `-Winconsistent-missing-override` about a class that uses it on some hooks

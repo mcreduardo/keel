@@ -6,7 +6,7 @@ The composition is fixed at compile time, but configuration is only known at run
 Three tools, from the simplest:
 
 - [a component that creates the configured implementation](#first-choice-a-component-that-creates-the-configured-one)
-  in `init()`, when the implementations need the same dependencies;
+  in its constructor, when the implementations need the same dependencies;
 - [a different composition](composition.md#several-compositions-in-one-program), when
   the answer is known before `main()` composes (a build, a product, a flag `main()` reads);
 - [`keel::Boot<...>` and `keel::Choice<...>`](#keelboot-and-keelchoice-decide-before-building),
@@ -19,7 +19,7 @@ gets it, in every configuration.
 ## First choice: a component that creates the configured one
 
 When the implementations need the same dependencies, make them plain classes, and let one
-component create the configured one in `init()` and forward the interface to it:
+component create the configured one in its constructor and forward the interface to it:
 
 ```cpp
 struct Cache {
@@ -32,10 +32,7 @@ class MemoryCache : public Cache { /* ... */ };
 
 class CacheComponent : public keel::Component<Config, Logger>, public keel::Provides<Cache>, public Cache {
 public:
-    bool get(std::string_view key, std::string& value) override { return impl_->get(key, value); }
-
-private:
-    void init() override {
+    CacheComponent() {
         const Config& config = getComponent<Config>();
         if (config.cache() == "redis") {
             impl_ = std::make_unique<RedisCache>(config.redisUrl(), getComponent<Logger>());
@@ -43,6 +40,9 @@ private:
             impl_ = std::make_unique<MemoryCache>(config.cacheSize());
         }
     }
+    bool get(std::string_view key, std::string& value) override { return impl_->get(key, value); }
+
+private:
     std::unique_ptr<Cache> impl_;
 };
 
@@ -53,8 +53,8 @@ It is ordinary C++, with nothing new to learn, and there is always exactly one `
 The trade-offs:
 
 - The component declares the **union of the dependencies** of every implementation
-  (`Logger` above, even when the memory cache doesn't use it), so they are all built and
-  initialized, in every configuration.
+  (`Logger` above, even when the memory cache doesn't use it), so they are all built in
+  every configuration.
 - The implementations **aren't components**: no lifecycle hooks of their own, no
   `keel::AsyncInit`, no timings, no box in `toDot()`. The component forwards what they
   need.
@@ -91,8 +91,8 @@ same ones a build-time composition would list. The complete program is
 
 ### `keel::Boot<...>`
 
-- Lists the components the choices read. keel builds and initializes them first, before
-  anything else is even constructed.
+- Lists the components the choices read. keel constructs them first, before anything
+  else.
 - A boot component may only depend on boot components (`BootDependsOnMain`).
 - Everything in `keel::Boot<...>` must be read by some `choose()`, directly or through its
   dependencies (`BootNotNeeded`). It is for the decisions, not for whatever should come up
@@ -140,31 +140,26 @@ requires `RedisConnection`, and both are in `Redis`.
 
 ### What happens at runtime
 
-An App with choices constructs only its boot components. Then `init()`:
+The App's constructor, in an App with choices:
 
-1. initializes `keel::Boot<...>`, in dependency order;
+1. constructs `keel::Boot<...>`, in dependency order;
 2. calls each choice's `choose()` with the boot components;
 3. constructs what is always there and the members of the options picked, in dependency
-   order;
-4. initializes them.
+   order.
 
-`start()`, `stop()` and `deinit()` cover both parts as one application. A failure anywhere
-rolls back what was initialized, boot included; a `choose()` that throws leaves nothing
-else constructed. The [lifecycle](lifecycle.md#failures-during-startup) is otherwise the
-usual one.
+`start()`, `stop()` and destruction cover both parts as one application. A failure anywhere
+destroys what was constructed, boot included; a `choose()` that throws leaves nothing else
+constructed. The [lifecycle](lifecycle.md#failures-during-startup) is otherwise the usual
+one.
 
-The App keeps its constructor arguments for the components built in `init()`: an lvalue
-by reference (it must outlive `init()`), an rvalue by value.
-
-At the root, `app.getComponent<T>()` before `init()` works for boot components (to
-configure them); for anything else it throws `keel::Error` ("call it after init()").
-After `init()`, it throws for a component in an option that wasn't picked.
+At the root, `app.getComponent<T>()` throws `keel::Error` for a component in an option that
+wasn't picked.
 `run(&T::f)` on a `T` that exists only in some options doesn't compile
 (`RunTargetNotInEveryRun`): call it from a lambda that looks it up first.
 
 Introspection: `initOrder()` lists every component that may exist, boot first. `timings()`
 has only those built. `toDot()` marks boot components (`boot`), option members
-(`option of CacheChoice`), and, after `init()`, the members not picked, in gray
+(`option of CacheChoice`), and the members not picked, in gray
 (`(not picked)`).
 
 ## Turning a feature off

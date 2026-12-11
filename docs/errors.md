@@ -253,7 +253,8 @@ accessor to use instead.
 | `getComponent<T>()`/`findComponent<T>()` on `All<T>` | `T is declared keel::All<T> or keel::Optional<keel::All<T>>; use getAll<T>()` | `getAll<T>()` |
 | any accessor on `After<All<T>>` | `T is declared keel::After<keel::All<T>>, which is ordering only; replace it with keel::All<T> ...` | list `All<T>` (or `Optional<All<T>>`) and use `getAll<T>()` |
 | `getComponent<keel::AsyncInit>()` (also `Provides<I>`, `AsyncStart`; any accessor) | `keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are base classes, not dependencies` | nothing to look up |
-| `stop()` or `deinit()` without `noexcept` (20) | the compiler's own: `exception specification of overriding function is more lax than base version` | add `noexcept` |
+| `stop()` without `noexcept` (20) | the compiler's own: `exception specification of overriding function is more lax than base version` | add `noexcept` |
+| a component whose destructor is `noexcept(false)` | the compiler's own: `exception specification of overriding function is more lax than base version` | handle the failure inside; remove `noexcept(false)` |
 
 ### The composition root
 
@@ -373,16 +374,11 @@ thrown for:
 
 | Situation | Message (example) |
 |---|---|
-| a lookup from a constructor | `keel: getComponent<Logger>() called before the component was part of an application (from its constructor?) ...` |
-| a lookup before `App::init()`, or after the caller's own `deinit()` | `keel: Server used Logger before init()` / `... after its deinit()` |
-| a lookup of a dependency that isn't initialized (yet, or any more) | `keel: Server used Logger before it was initialized` / `... after it was deinitialized` |
-| the root asks for a component outside `keel::Boot<...>` before `init()` (an App with choices) | `keel: getComponent<Publisher>(): built by init(), after the choices; call it after init()` |
+| a lookup in a component an App didn't construct (a unit test that constructs it directly) | `keel: getComponent<Logger>() called on a component that an App didn't construct` |
 | the root asks for a component of an option that wasn't picked | `keel: getComponent<Tls>(): not part of this run (it is in an option that wasn't picked)` |
-| `init()` twice, or `run()` after `init()` | `keel: init() can be called only once per App` |
-| `start()` before `init()` (or while it runs), while `start()` runs, twice, after `stop()`, after a failed startup, after `deinit()` | `keel: start() called before init()`, ... |
-| `disableAsyncForDebugging()` after `init()` | `keel: disableAsyncForDebugging() must be called before init()` |
+| `start()` while `start()` runs, twice, after `stop()`, after a failed `start()`, or `run()` after `start()` | `keel: start() can be called only once per App (no restart after stop())`, ... |
 
-No dependency problem is left to `init()`: which option a choice picks is up to its
+No dependency problem is left to startup: which option a choice picks is up to its
 `choose()`, and what that throws propagates unchanged, after the usual
 [rollback](lifecycle.md#failures-during-startup). A thread for an async component
 that can't be created fails startup with `std::system_error`, not `keel::Error`. Exceptions thrown by your own

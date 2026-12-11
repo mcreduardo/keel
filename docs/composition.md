@@ -9,6 +9,10 @@ auto app = keel::compose<A, B, C>(argc, argv);  // a keel::App<A, B, C>
 keel::App<A, B, C> same(argc, argv);            // the same thing
 ```
 
+Either line constructs every component, in dependency order. Destroying the `App` destroys
+them in reverse. To construct it later than where it is declared, use
+`std::optional<keel::App<...>>` and `emplace(...)`.
+
 The composition is checked when the `App` type is instantiated: types that aren't
 components, duplicates, missing and ambiguous dependencies, cycles, and the rest of
 [the compile-time checks](errors.md#at-compile-time). Then keel derives the order from the
@@ -22,8 +26,8 @@ dependency graph:
   [async components](async.md), the order is fully determined by the graph and the list,
   and the same on every run.
 
-The order applies to everything: construction, `init()` and `start()` follow it;
-`stop()`, `deinit()` and destruction run in reverse.
+The order applies to everything: construction and `start()` follow it; `stop()` and
+destruction run in reverse.
 
 - **Components are stored inside the `App` object**, not heap-allocated (the registry has
   its own small tables).
@@ -48,8 +52,9 @@ class Logger : public keel::Component<CliArgs> {};  // default-constructed
 auto app = keel::compose<Logger, CliArgs>(argc, argv);
 ```
 
-- **Keep constructors cheap.** Store the arguments and do the real work in `init()`.
-  Dependencies aren't usable in a constructor.
+- **The constructor is where the work is done.** It runs after every dependency is
+  constructed, and can use them. Leave activity (threads, accepting connections) to
+  `start()`.
 - **Use distinctive parameter types.** Arguments go to *every* component that accepts
   them, so a component with a `std::string` constructor would also receive a path meant
   for `Config`. A settings struct avoids that.
@@ -59,6 +64,9 @@ auto app = keel::compose<Logger, CliArgs>(argc, argv);
   constructor takes only some of the arguments, is ambiguous for them, or needs one by
   value that is move-only (arguments are passed as lvalues), keel default-constructs it,
   if it can. A component that can't be constructed either way is a compile error.
+- **`keel::disableAsyncForDebugging` goes first** and isn't passed on:
+  `keel::compose<A, B, C>(keel::disableAsyncForDebugging, argc, argv)` (see
+  [Async startup](async.md#debugging-keeldisableasyncfordebugging)).
 
 ### Settings for several components
 
@@ -109,10 +117,10 @@ app.getComponent<HttpServer>();  // a component of the App
 app.getComponent<Storage>();     // the one component that derives from keel::Provides<Storage>
 ```
 
-- It works **before `init()`** too, so the root can configure a component before startup.
-  In an App with [choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building), only `keel::Boot<...>` is built before `init()`: anything
-  else throws `keel::Error` until then. After `init()`, a component of an option that wasn't
-  picked throws `keel::Error`.
+- It works as soon as the `App` is constructed, so the root can configure a component
+  before `start()`. In an App with
+  [choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building), a
+  component of an option that wasn't picked throws `keel::Error`.
 - A type the `App` doesn't have is a compile error (`NotInApp<T>`), and so is an interface
   with two providers that can exist together (`AmbiguousInterface<I, TypeList<...>>`). So is
   a provider that derives from `Provides<I>` but can't be used as an `I`
