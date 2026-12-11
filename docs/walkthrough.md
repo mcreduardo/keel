@@ -4,7 +4,7 @@
 
 One small service that uses the main features together: configuration from the command
 line, an optional component, an ordering-only dependency, an implementation chosen at
-runtime, a composition guard, and the init order and timings. The code blocks on this page,
+runtime (`keel::Boot` and `keel::Choice`), a composition guard, and the init order and timings. The code blocks on this page,
 in order, are one program.
 
 ```sh
@@ -24,6 +24,7 @@ A settings struct, filled from the command line. `Config` is the only component 
 #include <cstdio>
 #include <exception>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -60,20 +61,26 @@ private:
 
 ## An optional component
 
-`Metrics` may be turned off by configuration (`keel::Conditional`), and `Database` works
-without it (`keel::Optional`; a plain `Metrics` in its list wouldn't compile). See
+Configuration decides whether `Metrics` exists: it is an option of a `keel::Choice`, picked
+once `Config` is up, and `keel::None` is the other option. `Database` works without it
+(`keel::Optional`; a plain `Metrics` in its list wouldn't compile). See
 [Decisions at runtime](runtime-decisions.md) and
 [Dependencies](dependencies.md#optional-keeloptionalt).
 
 ```cpp
-class Metrics : public keel::Component<Config>, public keel::Conditional {
+class Metrics : public keel::Component<> {
 public:
     void count() { ++count_; }
     int total() const { return count_; }
 
 private:
-    bool enabled() const override { return getComponent<Config>().settings().metrics; }
     int count_ = 0;
+};
+
+struct MetricsChoice : keel::Choice<Metrics, keel::None> {
+    static Pick choose(const Config& config) {
+        return config.settings().metrics ? pick<Metrics>() : pick<keel::None>();
+    }
 };
 
 class Database : public keel::Component<Logger, keel::Optional<Metrics>> {
@@ -86,7 +93,7 @@ public:
 private:
     void init() override {
         logger_ = &getComponent<Logger>();
-        metrics_ = findComponent<Metrics>();  // nullptr: not composed, or disabled
+        metrics_ = findComponent<Metrics>();  // nullptr: not picked
         logger_->info(metrics_ != nullptr ? "db connected (with metrics)" : "db connected");
     }
     void deinit() noexcept override { logger_->info("db disconnected"); }
@@ -103,9 +110,9 @@ class Migrations : public keel::Component<Database> {
 
 ## An implementation chosen at runtime
 
-Two implementations of `Storage`, both composed; configuration enables one
-(`keel::Alternative` and `keel::Conditional`). They are components of their own because
-they need different dependencies: only `DatabaseStorage` uses the `Database`. (When the
+Two implementations of `Storage`, options of one `keel::Choice`; only the one picked is
+built. They are components of their own because they need different dependencies: only
+`DatabaseStorage` uses the `Database`. (When the
 implementations need the same ones, one component that creates the configured
 implementation is simpler: see [Decisions at runtime](runtime-decisions.md).)
 Dependents just use `Storage`.
@@ -116,25 +123,31 @@ struct Storage {
     virtual void put(const std::string& key, const std::string& value) = 0;
 };
 
-class MemoryStorage : public keel::Component<Config>, public keel::Alternative<Storage>, public Storage,
-                      public keel::Conditional {
+class MemoryStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {
 public:
     void put(const std::string& key, const std::string& value) override { data_[key] = value; }
 
 private:
-    bool enabled() const override { return getComponent<Config>().settings().storage == "memory"; }
     std::map<std::string, std::string> data_;
 };
 
-class DatabaseStorage : public keel::Component<Config, Database>, public keel::Alternative<Storage>, public Storage,
-                        public keel::Conditional {
+class DatabaseStorage : public keel::Component<Database>, public keel::Provides<Storage>, public Storage {
 public:
     void put(const std::string& key, const std::string& value) override { database_->query("put " + key + "=" + value); }
 
 private:
-    bool enabled() const override { return getComponent<Config>().settings().storage == "db"; }
     void init() override { database_ = &getComponent<Database>(); }
     Database* database_ = nullptr;
+};
+
+// Reads only Config, which keel::Boot<Config> brings up first (below).
+struct StorageChoice : keel::Choice<MemoryStorage, DatabaseStorage> {
+    static Pick choose(const Config& config) {
+        const std::string& storage = config.settings().storage;
+        if (storage == "memory") return pick<MemoryStorage>();
+        if (storage == "db") return pick<DatabaseStorage>();
+        throw std::runtime_error("unknown storage '" + storage + "'");
+    }
 };
 ```
 
@@ -155,7 +168,7 @@ public:
 private:
     void init() override {
         logger_ = &getComponent<Logger>();
-        storage_ = &getComponent<Storage>();  // the enabled alternative
+        storage_ = &getComponent<Storage>();  // the one picked
         port_ = getComponent<Config>().settings().port;
     }
     void start() override { logger_->info("listening on port " + std::to_string(port_)); }
@@ -169,15 +182,16 @@ private:
 
 ## The composition root
 
-The components in any order, grouped with a bundle. The guard checks a variant this
-program doesn't run (one without `Metrics`), so it can't rot. See
+The components in any order, grouped with a bundle, and `keel::Boot<Config>`: what the
+choices read, built and initialized first. The guard checks a variant this program doesn't
+run (one without metrics at all), so it can't rot. See
 [Composing an application](composition.md).
 
 ```cpp
-using Core = keel::Bundle<Config, Logger>;
-using Service = keel::App<HttpServer, Core, Metrics, Database, Migrations, MemoryStorage, DatabaseStorage>;
+using Core = keel::Bundle<Logger, Database, Migrations>;
+using Service = keel::App<keel::Boot<Config>, HttpServer, Core, MetricsChoice, StorageChoice>;
 
-static_assert(keel::requireValid<HttpServer, Core, Database, Migrations, MemoryStorage, DatabaseStorage>);
+static_assert(keel::requireValid<keel::Boot<Config>, HttpServer, Core, StorageChoice>);
 static_assert(Service::initOrder()[0] == "Config");
 
 int main(int argc, char** argv) try {
@@ -201,9 +215,10 @@ int main(int argc, char** argv) try {
 Things to try:
 
 - Run it with `db` and with `--no-metrics`, and compare the output and the timings.
-- Remove `MemoryStorage` from `Service` and run it without arguments: `init()` fails with
-  `keel: HttpServer uses Storage: none of its alternatives (DatabaseStorage) is enabled`,
-  and everything already initialized is rolled back.
+- Run it with `cloud`: `StorageChoice::choose()` throws `unknown storage 'cloud'` once
+  `Config` is up, and nothing else is built.
+- Make `HttpServer` list `Metrics` instead of nothing: the build fails with
+  `NotInEveryRun<..., Metrics, MetricsChoice>`; `keel::Optional<Metrics>` compiles.
 - Make `Database` depend on `HttpServer`: the build fails with a `DependencyCycle` naming
   the components on the cycle.
 - Print `app.toDot()` and render it with Graphviz

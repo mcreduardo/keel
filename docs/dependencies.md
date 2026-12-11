@@ -3,14 +3,13 @@
 [keel](../README.md) › docs › Dependencies and interfaces
 
 What a component **needs** goes in its `keel::Component<...>` list, and only that. What it
-**is** goes in its base classes: the interfaces it implements (`keel::Provides<I>`,
-`keel::Alternative<I>`) and how it runs (`keel::Conditional`, `keel::AsyncInit`,
-`keel::AsyncStart`):
+**is** goes in its base classes: the interfaces it implements (`keel::Provides<I>`) and how
+it runs (`keel::AsyncInit`, `keel::AsyncStart`):
 
 | You write | Meaning | Access |
 |---|---|---|
 | `T` | **Required.** `T` must be composed; it comes first. | `getComponent<T>()` returns `T&` |
-| `keel::Optional<T>` | **Optional.** Used if composed; it comes first if so. | `findComponent<T>()` returns `T*`, `nullptr` if absent or disabled |
+| `keel::Optional<T>` | **Optional.** Used if composed; it comes first if so. | `findComponent<T>()` returns `T*`, `nullptr` if absent (or in an option not picked) |
 | `keel::After<T>` | **Ordering only.** Come after `T` if `T` is composed. | none |
 | `keel::All<I>` | **Every** provider of `I`, **at least one**. | `getAll<I>()` returns `std::vector<I*>`, never empty |
 | `keel::Optional<keel::All<I>>` | Every provider of `I`, **possibly none**. | `getAll<I>()`, possibly empty |
@@ -19,8 +18,6 @@ What a component **needs** goes in its `keel::Component<...>` list, and only tha
 | You derive from | Meaning | Effect |
 |---|---|---|
 | `public keel::Provides<I>` | This component **implements the interface `I`**. | others can depend on `I` |
-| `public keel::Alternative<I>` | **One of several** implementations of `I`, chosen at runtime (with `keel::Conditional`). | others depend on plain `I`; see [Decisions at runtime](runtime-decisions.md#keelalternativei-implementations-that-are-components-of-their-own) |
-| `public keel::Conditional` | Configuration may turn it off. | see [Decisions at runtime](runtime-decisions.md#keelconditional-a-component-that-may-be-off) |
 | `public keel::AsyncInit`, `public keel::AsyncStart` | Run this component's `init()` / `start()` on a thread of its own. | see [Async startup](async.md) |
 
 "Comes first" means constructed and initialized before this component, and deinitialized
@@ -41,10 +38,9 @@ class Router : public keel::Component<Database, Logger> {
 ```
 
 `Database` must be composed (else `MissingDependency<Router, Database>`) and is
-initialized before `Router`. It can't be a component that configuration may turn off (a
-[`keel::Conditional`](runtime-decisions.md#keelconditional-a-component-that-may-be-off)):
-that is a compile error, `RequiredConditional<Router, Database>`. A required dependency is
-always there.
+initialized before `Router`. It can't be a component that exists only when some option of
+a [choice](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building) is picked: that is a compile error, `NotInEveryRun<Router, Database,
+Choice>`. A required dependency is always there.
 
 ## Optional: `keel::Optional<T>`
 
@@ -62,8 +58,8 @@ class HttpServer : public keel::Component<Router, keel::Optional<Metrics>> {
 };
 ```
 
-If `Metrics` is composed, it comes before `HttpServer`. If it isn't, or if it is a
-`keel::Conditional` that is disabled at runtime, `findComponent` returns `nullptr` and the
+If `Metrics` is composed, it comes before `HttpServer`. If it isn't, or if it is in
+an option of a choice that wasn't picked, `findComponent` returns `nullptr` and the
 application runs without it.
 
 ## Ordering only: `keel::After<T>`
@@ -87,7 +83,7 @@ destruction too. If `T` isn't composed, nothing happens, like systemd's `After=`
 
 For an interface `I`, `After<I>` names one `I`, like `I` and `Optional<I>`: it comes after
 the provider of `I`, and two providers are `AmbiguousDependency` (unless they are
-alternatives, chosen at runtime: then it comes after each). To come after every provider,
+in different options of one choice: then it comes after the one built). To come after every provider,
 list `keel::After<keel::All<I>>`; no provider is fine there too. A provider of `I` can't
 list either (a cycle, see [Collections](#collections-keelalli-and-keeloptionalkeelalli)).
 
@@ -118,7 +114,7 @@ auto app = keel::compose<Service, DiskStorage, Config>();
 
 - A dependency on plain `Storage` (required or `Optional`) means "**the** storage": the
   composition must have one provider. With two, it is `AmbiguousDependency`, unless the
-  providers are [alternatives](runtime-decisions.md#keelalternativei-implementations-that-are-components-of-their-own)
+  providers are in different options of one [choice](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building), so that only one is built,
   or the dependent asks for a specific one through a
   [role interface](patterns.md#picking-one-of-several-providers-role-interfaces).
 - Several providers of an interface are fine in themselves. A component that wants all of
@@ -128,14 +124,13 @@ auto app = keel::compose<Service, DiskStorage, Config>();
 - It must derive publicly and unambiguously from each one (else
   `NotDerivedFromInterface<C, I>`), and from each `keel::Provides<I>` publicly and once
   (else `InaccessibleBase<C, keel::Provides<I>>`; `class` bases are private by default).
-- `keel::Provides<I>` is not a list entry: listing it (or `keel::Alternative<I>`) in
+- `keel::Provides<I>` is not a list entry: listing it in
   `keel::Component<...>` is `InvalidDependency<C, keel::Provides<I>>`. The list says what a
   component needs, its bases what it is.
 - keel finds out what a component provides by asking: "does `C` provide `I`?", for each
   `I` that something refers to (a dependency of a composed component, or the root's
   `getComponent<I>()` or `run(&I::f)`). C++20 can't list a class's base classes. So a
-  `keel::Provides<I>` or `keel::Alternative<I>` that nothing refers to has no effect: it
-  isn't checked (except that an alternative must be a `keel::Conditional`), and
+  `keel::Provides<I>` that nothing refers to has no effect: it isn't checked, and
   [`App::toDot()`](inspection-and-testing.md) doesn't show it.
 
 This is how you swap implementations without touching the components that use them:
@@ -145,7 +140,7 @@ production composes `DiskStorage`, a test composes `FakeStorage` (see
 ### Dependencies match by exact type
 
 A dependency on `T` resolves to the component `T`, or to the one that derives from
-`Provides<T>` (or `Alternative<T>`). Nothing else: keel doesn't look for a class that
+`Provides<T>`. Nothing else: keel doesn't look for a class that
 happens to derive from `T`. When one does, that is almost always a forgotten
 `Provides<T>`, so keel reports it:
 
@@ -223,7 +218,7 @@ class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
   };
   ```
 
-- `getAll<I>()` returns the enabled providers **in init order**: each after the ones it
+- `getAll<I>()` returns the providers built **in init order**: each after the ones it
   depends on. A game loop that updates `All<System>` updates input before physics before
   rendering, if that's how they depend on each other. It returns a new vector per call:
   call it in `init()` and keep it.
@@ -250,14 +245,13 @@ class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
 
   What needs the summary depends on `HealthReport`; what is one more check provides
   `HealthCheck`.
-- Providers that configuration turned off (a disabled
-  [`keel::Conditional`](runtime-decisions.md#keelconditional-a-component-that-may-be-off))
-  are left out. So that an `All<I>` is never empty, at least one provider must not be
-  conditional, else it is a compile error: `OnlyConditionalProviders<HealthEndpoint,
-  HealthCheck, TypeList<...>>`. `Optional<All<I>>` has no such rule.
+- Providers in options of a [choice](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building) that weren't picked are left out. So that an
+  `All<I>` is never empty, some provider must be there in every run, else it is a compile
+  error: `NotInEveryRun<HealthEndpoint, HealthCheck, Choice>`. `Optional<All<I>>` has no such
+  rule.
 - **Nothing is left out silently.** A composed class that derives from `I` without
   providing it would be missing from the list, so it is a compile error:
   `UndeclaredProvider<HealthEndpoint, HealthCheck, Cache>`.
-- `keel::After<keel::All<I>>` orders after every provider (enabled or not), possibly none,
+- `keel::After<keel::All<I>>` orders after every provider built, possibly none,
   and gives no access, like `After<T>`.
 - `All<Optional<I>>` is `InvalidDependency`, with a hint to write `Optional<All<I>>`.

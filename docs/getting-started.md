@@ -173,9 +173,7 @@ keel: getComponent<T>() requires T to be listed in this component's keel::Compon
 
 Rules:
 
-- **Dependencies are usable from `init()` on** (and from a
-  [`keel::Conditional`](runtime-decisions.md#keelconditional-a-component-that-may-be-off)'s
-  `enabled()`), not in the constructor. Every component is constructed first, then
+- **Dependencies are usable from `init()` on**, not in the constructor. Every component is constructed first, then
   initialized in dependency order. `getComponent` from a constructor throws `keel::Error`.
 - **Fetch once, keep the pointer.** A lookup is a hash-map access plus lifecycle checks
   (it doesn't allocate), so it isn't meant for a hot path. Resolve dependencies in

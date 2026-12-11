@@ -38,9 +38,9 @@ stopped. Most components only need `init()`, and maybe `deinit()`.
 report a failure to. An override without `noexcept` doesn't compile, and an exception that
 escapes one ends the program (`std::terminate`). Handle or log cleanup failures inside.
 
-A component that derives from `keel::Conditional` can be turned off at runtime by its
-`enabled()`; a disabled component runs none of these hooks. See
-[Decisions at runtime](runtime-decisions.md).
+In an App with [choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building), `init()` first initializes `keel::Boot<...>`, then makes
+the choices, then builds and initializes the rest. An option that isn't picked is never
+constructed, so its hooks never run.
 
 ## Guarantees
 
@@ -52,8 +52,8 @@ A component that derives from `keel::Conditional` can be turned off at runtime b
   your dependencies are still initialized: you can still use them (log "closing").
 
 "Depend on" covers required dependencies, `Optional<T>` and `After<T>` when `T` is
-composed, every provider of an `All<I>` (or `Optional<All<I>>`, `After<All<I>>`), and every
-`Alternative<I>` of an interface `I` you depend on. Components with no dependency path
+composed, and every provider of an `All<I>` (or `Optional<All<I>>`, `After<All<I>>`), of
+those built. Components with no dependency path
 between them keep the order of the `compose<...>` list, but don't rely on that: if the
 order matters, declare it (`After<T>` if there is no real use).
 
@@ -65,7 +65,6 @@ These guarantees also hold when components run on threads of their own: see
 | From | `getComponent`, `findComponent`, `getAll` |
 |---|---|
 | the constructor | throw `keel::Error` (not part of an application yet) |
-| `enabled()` (a `keel::Conditional`) | work; for a dependency on `keel::Alternative<>`s, keel hasn't checked the choice yet (none or several enabled throws `keel::Error`) |
 | `init()`, `start()`, `stop()`, `deinit()` | work |
 | after your own `deinit()` | throw `keel::Error` |
 
@@ -123,8 +122,7 @@ app.run(&HttpServer::serveForever);                                        // or
   for the shutdown signal; the components work on their own threads meanwhile.
 
 - `run(&C::f)` calls `f` on the component `C`, or on the one component that provides the
-  interface `C`. `f` must be accessible where you write `&C::f` (public, for `main()`). It resolves `C` after `init()` and before `start()`, so a disabled `C`
-  throws `keel::Error` before anything starts.
+  interface `C`. `f` must be accessible where you write `&C::f` (public, for `main()`). It resolves `C` after `init()` and before `start()`.
 - A member function inherited from a base class has the base's type (`&Server::serve` may
   be a `void (Loop::*)()`), so it works only if the component provides `Loop`; otherwise
   use a lambda.

@@ -85,7 +85,7 @@ features together.
 ## Features
 
 The `Component<...>` list says what a component needs; what it is (`Provides<I>`,
-`Alternative<I>`, `Conditional`, `AsyncInit`, `AsyncStart`) goes in its other base classes.
+`AsyncInit`, `AsyncStart`) goes in its other base classes.
 
 **Every dependency is declared.** Required, optional, or ordering only; the accessor must
 match the declaration.
@@ -94,7 +94,7 @@ match the declaration.
 class HttpServer : public keel::Component<Router, Logger, keel::Optional<Metrics>, keel::After<Migrations>> {
     void init() override {
         router_ = &getComponent<Router>();     // Router&: always there
-        metrics_ = findComponent<Metrics>();   // Metrics*: nullptr if not composed or disabled
+        metrics_ = findComponent<Metrics>();   // Metrics*: nullptr if not composed
     }
     Router* router_ = nullptr;
     Metrics* metrics_ = nullptr;
@@ -127,7 +127,7 @@ And more:
 
 | Feature | In one line |
 |---|---|
-| [Decisions at runtime](docs/runtime-decisions.md) | configuration can turn a component off (`keel::Conditional`; requiring one doesn't compile) or choose between implementations (`keel::Alternative<I>`, checked at startup) |
+| [Decisions at runtime](docs/runtime-decisions.md) | configuration picks options before they are built: `keel::Boot<...>` comes up first, each `keel::Choice<...>` picks one option, and only that is built; requiring what may not be built doesn't compile |
 | [Bundles and guards](docs/composition.md) | name groups of components, compose variants, check every variant on every build (`keel::requireValid`) |
 | [Async startup](docs/async.md) | a slow `init()` or `start()` runs on a thread of its own (base classes `keel::AsyncInit`, `keel::AsyncStart`), opt-in |
 | [Introspection](docs/inspection-and-testing.md) | the init order at compile time, timings of every lifecycle call, the graph for Graphviz |
@@ -144,7 +144,7 @@ in about 1 s on top of the standard headers (Apple clang 17, `-O0`, Apple M1).
 | [Dependencies and interfaces](docs/dependencies.md) | required, `Optional`, `After`, `Provides`, `All`, `Optional<All>`, `After<All>` |
 | [Lifecycle](docs/lifecycle.md) | `init` / `start` / `stop` / `deinit`, guarantees, failures and rollback, `run` |
 | [Composing an application](docs/composition.md) | `compose`, `App`, constructor arguments, `Bundle`, several compositions |
-| [Decisions at runtime](docs/runtime-decisions.md) | choosing an implementation (a factory, or `Alternative`), `Conditional`, turning a feature off |
+| [Decisions at runtime](docs/runtime-decisions.md) | choosing an implementation (a factory, or `Boot` and `Choice`), turning a feature off |
 | [Async startup](docs/async.md) | `AsyncInit`, `AsyncStart`, scheduling, thread safety, `disableAsyncForDebugging` |
 | [Inspecting and testing](docs/inspection-and-testing.md) | `requireValid`, `isValid`, init order, timings, the DOT graph, testing with fakes |
 | [Errors](docs/errors.md) | every compile-time diagnostic with its fix, and every runtime `keel::Error` |
@@ -162,12 +162,12 @@ top; the CMake build compiles all of them and runs them as tests.
 | [`compose.cpp`](examples/compose.cpp) | components, `getComponent`, `Optional`, the composition root |
 | [`interfaces.cpp`](examples/interfaces.cpp) | `Provides`, `All`, `Optional<All>`, build variants, a test with fakes |
 | [`lifecycle.cpp`](examples/lifecycle.cpp) | `init`/`start`/`stop`/`deinit`, `After`, `run`, rollback of a failed start |
-| [`runtime_choices.cpp`](examples/runtime_choices.cpp) | a factory component, `Conditional`, `Alternative`, `keel::run` with a member function |
+| [`runtime_choices.cpp`](examples/runtime_choices.cpp) | a factory component, `Boot`, `Choice`, `None`, `keel::run` with a member function |
 | [`async.cpp`](examples/async.cpp) | `AsyncInit`, `AsyncStart`, `disableAsyncForDebugging()` |
 | [`introspection.cpp`](examples/introspection.cpp) | `initOrder()`, `timings()`, `toDot()` |
 | [`bundles.cpp`](examples/bundles.cpp) | `Bundle`, several compositions, `requireValid`, `isValid` |
 | [`telemetryd.cpp`](examples/telemetryd.cpp) | a small telemetry agent: seven components, no god class |
-| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `35` |
+| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `38` |
 
 ## Requirements
 
@@ -182,8 +182,7 @@ top; the CMake build compiles all of them and runs them as tests.
   compositions (around a hundred components or more) will likely need
   `/constexpr:steps1000000` there. More in [platform notes](docs/reference.md#requirements-and-platform-notes).
 - On MSVC, most of keel's compile errors show the real types, as on GCC and Clang. A few
-  (around bundles, `run(&C::f)` targets and `Alternative<I>` without `Conditional`) may still
-  show a type as an internal name.
+  (around bundles and `run(&C::f)` targets) may still show a type as an internal name.
 
 ## Using keel
 

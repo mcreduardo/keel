@@ -5,6 +5,40 @@ All notable changes to keel are listed here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0, a new minor version
 may change the API.
 
+## Unreleased
+
+### Changed (breaking)
+
+- `keel::Conditional`, `keel::Alternative<I>` and `enabled()` are removed, replaced by
+  `keel::Boot<...>` and `keel::Choice<...>`: configuration picks options before they are
+  built, instead of switching components off after everything was built. A component that
+  derived from `keel::Alternative<I>` and `keel::Conditional` now derives from
+  `keel::Provides<I>` and is an option of a choice; a conditional component is an option of
+  a choice with `keel::None`.
+- Removed diagnostics: `MixedProviders`, `OnlyConditionalProviders`, `RequiredConditional`,
+  `AlternativeNotConditional`, `ProvidesAndAlternative`, `RunTargetConditional`. The
+  runtime errors about disabled components and alternatives are gone.
+- Components are constructed explicitly, one slot each, instead of as base subobjects. An App
+  with choices constructs only its `keel::Boot<...>` components; `init()` builds the rest,
+  after the choices, keeping the constructor arguments until then (lvalues by reference,
+  rvalues by value). Before `init()`, `App::getComponent<T>()` on such an App throws for
+  anything outside `keel::Boot<...>`.
+- `initOrder()` lists every component that may exist, options included; `toDot()` marks
+  `boot`, `option of C` and, after `init()`, `(not picked)`.
+- `examples/compile_errors.cpp` has 38 cases, renumbered.
+
+### Added
+
+- `keel::Boot<Cs...>`: the components the choices read, built and initialized first.
+- `keel::Choice<Options...>`: a decision made after boot, in
+  `static Pick choose(const T&...)` returning `pick<Option>()`. An option is a component, a
+  `keel::Bundle<...>`, or `keel::None`; only the one picked is built. In the main list, a
+  component is always there; in an option, exactly when the option is picked.
+- `keel::None`: the empty option.
+- Diagnostics: `NotInEveryRun`, `BootDependsOnMain`, `BootNotNeeded`, `BootListedTwice`,
+  `BadChoose`, `ChooseReadsOutsideBoot`, `InvalidOption`, `ListedAndOption`,
+  `RunTargetNotInEveryRun`, and a `static_assert` in `pick<Option>()`.
+
 ## 0.2.0 – 2026-11-10
 
 ### Added

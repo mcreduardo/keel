@@ -34,7 +34,7 @@ spreads through the codebase. keel is built to avoid each:
 | Objection | keel |
 |---|---|
 | Wiring is invisible (annotations, registration, container rules) | Dependencies are on the class line; the composition is one explicit list |
-| Mistakes show up at startup or on first use | Missing, ambiguous and cyclic dependencies don't compile, and the error names the types; nothing may require a component that configuration can turn off, except through `Alternative<>`, whose choice is the one thing checked when the application starts |
+| Mistakes show up at startup or on first use | Missing, ambiguous and cyclic dependencies don't compile, and the error names the types; nothing may require a component that exists only when configuration picks it |
 | Ownership and lifetimes are unclear (scopes, transients) | The App owns every component, one instance each, for the life of the application |
 | Interfaces and factories for everything | Meant for coarse components; plain C++ inside, interfaces only where you want to swap |
 | Runtime reflection, RTTI, heap per object | No RTTI; components are stored inside the App; a dependency is looked up once, in `init()`, through a map keyed by a per-type address |
@@ -83,20 +83,18 @@ breaks them, at compile time wherever possible.
    missing says so: `Optional<T>` for one component, `Optional<All<I>>` for a list that may
    be empty.
    *Enforced:* a missing dependency doesn't compile, `All<I>` with no provider doesn't
-   compile, and neither does a required dependency on a component that configuration may
-   turn off (a `keel::Conditional`): use `Optional<T>` for it. The exception is
-   `Alternative<I>`, whose choice is checked at startup.
+   compile, and neither does a required dependency on a component that exists only when
+   some option of a `keel::Choice` is picked: use `Optional<T>` for it.
 
 3. **Ambiguity is an error, never a guess.** When two components could satisfy "the" `I`,
    keel doesn't pick one for you. You say which one you mean (a
    [role interface](patterns.md#picking-one-of-several-providers-role-interfaces)), take them
-   all (`All<I>`), or declare them alternatives chosen by configuration (`Alternative<I>`).
+   all (`All<I>`), or make them options of one choice made by configuration (`keel::Choice`).
    *Enforced:* no "primary", no "first one wins"; two providers for a single dependency
    don't compile.
 
 4. **Matching is exact.** A dependency on `T` finds the component `T`, or a component whose
-   class derives publicly from `keel::Provides<T>` or `keel::Alternative<T>` (itself or
-   through a base). It never finds a class just because it derives from `T`.
+   class derives publicly from `keel::Provides<T>` (itself or through a base). It never finds a class just because it derives from `T`.
    *Enforced:* if that class is the only candidate, or it would be left out of `All<T>`, you
    get a compile error (`UndeclaredProvider`), not a silent miss.
 
@@ -108,11 +106,10 @@ breaks them, at compile time wherever possible.
 
 6. **The compiler checks the structure; runtime decides only what only runtime knows.**
    Who uses whom, what exists and what's ambiguous are compile-time facts. Runtime is for
-   configuration: `keel::Conditional` turns a component off, and nothing may require it
-   except through `Alternative<>`; elsewhere the code declares that it copes
-   (`Optional<T>`, `Optional<All<I>>`). `Alternative<>` chooses
-   among implementations, and its choice (exactly one enabled) is the one thing checked
-   when the application starts.
+   configuration: a `keel::Choice` picks one of its options once `keel::Boot<...>` is up,
+   before the rest is built, and only the option picked exists. Whatever may not exist is
+   declared so where it is used (`Optional<T>`, `Optional<All<I>>`), and a choice picks
+   exactly one option by construction, so no dependency is checked at startup.
 
 7. **One place composes the application.** The composition root lists every component.
    Components never create other components, and nothing registers itself from a static
@@ -131,3 +128,26 @@ breaks them, at compile time wherever possible.
 
 11. **Coarse components, plain C++ inside.** keel structures the application; it doesn't
     tell you how to write a component.
+
+## Why choices are made before building
+
+Earlier versions let configuration switch components off after the whole composition was
+built: a `keel::Conditional` base with an `enabled()` hook, and `keel::Alternative<I>` for
+several implementations of which one is enabled. That composed everything. A disabled
+alternative's dependencies were still constructed and initialized: a disabled HTTP
+exporter didn't stop its TLS context from loading a certificate. Keeping that off meant
+making the dependency conditional too, which then forced `Optional<>` on the alternative
+and a second `enabled()` that had to agree with the first.
+
+The cause was timing: `enabled()` was asked after construction, so keel had to construct
+everything that might be asked. Deciding first, with only `keel::Boot<...>` up, removes the
+reason. Options are plain components, the decision is one function, and an option not
+picked is never constructed.
+
+Two things were considered and left out. keel could infer the boot components from the
+parameters of `choose()`, but then some components would be constructed after others are
+initialized with nothing in the composition root saying which; `keel::Boot<...>` writes it
+down. And keel could drop components that only an option not picked needs, even when they
+are in the main list; that is convenient, but something listed could then be missing, and
+seeing why would take knowing the rule. Listing a component means it is there.
+

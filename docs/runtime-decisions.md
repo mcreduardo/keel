@@ -3,20 +3,20 @@
 [keel](../README.md) › docs › Decisions at runtime
 
 The composition is fixed at compile time, but configuration is only known at runtime.
-There are two ways to let configuration decide *within* a checked composition:
+Three tools, from the simplest:
 
-- [choose an implementation](#choose-an-implementation) in a plain component (a factory),
-  or with `keel::Alternative<I>`;
-- [turn a component off](#keelconditional-a-component-that-may-be-off) with
-  `keel::Conditional`.
+- [a component that creates the configured implementation](#first-choice-a-component-that-creates-the-configured-one)
+  in `init()`, when the implementations need the same dependencies;
+- [a different composition](composition.md#several-compositions-in-one-program), when
+  the answer is known before `main()` composes (a build, a product, a flag `main()` reads);
+- [`keel::Boot<...>` and `keel::Choice<...>`](#keelboot-and-keelchoice-decide-before-building),
+  when the implementations need different dependencies, some of which can't come up
+  everywhere.
 
-keel keeps the compile-time guarantee in both: a component that requires something gets
-it. The only composition failures left to runtime are those of `Alternative<I>`
-(none or several enabled), and only where the alternatives are used.
+keel keeps the compile-time guarantee in all three: a component that requires something
+gets it, in every configuration.
 
-## Choose an implementation
-
-### First choice: a component that creates the configured one
+## First choice: a component that creates the configured one
 
 When the implementations need the same dependencies, make them plain classes, and let one
 component create the configured one in `init()` and forward the interface to it:
@@ -49,183 +49,157 @@ private:
 class Repository : public keel::Component<Cache> { /* ... */ };  // gets the CacheComponent
 ```
 
-It is ordinary C++, with nothing new to learn, and there is nothing to get wrong at
-runtime: there is always exactly one `Cache`. The trade-offs:
+It is ordinary C++, with nothing new to learn, and there is always exactly one `Cache`.
+The trade-offs:
 
-- The factory declares the **union of the dependencies** of every implementation (`Logger`
-  above, even when the memory cache doesn't use it), so they are all composed and
-  initialized first.
-- The implementations **aren't components**: they don't get their own lifecycle hooks,
-  `keel::AsyncInit`, timings, or a box in `toDot()`. The factory forwards what they need
-  (its `start()` and `stop()` call theirs).
+- The component declares the **union of the dependencies** of every implementation
+  (`Logger` above, even when the memory cache doesn't use it), so they are all built and
+  initialized, in every configuration.
+- The implementations **aren't components**: no lifecycle hooks of their own, no
+  `keel::AsyncInit`, no timings, no box in `toDot()`. The component forwards what they
+  need.
 - Forwarding the interface is boilerplate, one line per member function.
 
-### `keel::Alternative<I>`: implementations that are components of their own
+Use it whenever the union is cheap and can't fail. When one implementation needs
+something that can't come up everywhere (a connection, a device, a certificate), use a
+choice.
 
-When the implementations need different dependencies, or each needs its own lifecycle,
-async init or introspection, compose all of them and let configuration enable one. Each
-derives from `keel::Alternative<I>`, from `I` and from `keel::Conditional`:
+## `keel::Boot` and `keel::Choice`: decide before building
 
-```cpp
-class RedisCache : public keel::Component<Config, Network>, public keel::Alternative<Cache>, public Cache,
-                   public keel::Conditional {
-    bool enabled() const override { return getComponent<Config>().cache() == "redis"; }
-    bool get(std::string_view key, std::string& value) override;
-};
-
-class MemoryCache : public keel::Component<Config>, public keel::Alternative<Cache>, public Cache,
-                    public keel::Conditional {
-    bool enabled() const override { return getComponent<Config>().cache() == "memory"; }
-    bool get(std::string_view key, std::string& value) override;
-};
-
-class Repository : public keel::Component<Cache> {  // doesn't know which one
-    void init() override { cache_ = &getComponent<Cache>(); }
-    Cache* cache_ = nullptr;
-};
-
-auto app = keel::compose<Repository, RedisCache, MemoryCache, Network, Config>(argc, argv);
-```
-
-- **Compile time:** several providers of `Cache` are allowed because each is an
-  `Alternative<Cache>`. An alternative that doesn't derive from `keel::Conditional` is an
-  error (`AlternativeNotConditional`), and so is mixing alternatives with a plain
-  `Provides<Cache>` base (`MixedProviders`) as soon as something needs one `Cache`.
-  `keel::Alternative<I>` is a base class, checked like `keel::Provides<I>`: only for an `I`
-  something refers to (here `Repository`), except the `keel::Conditional` rule.
-- **Runtime:** dependents of `Cache` are ordered after every alternative, so the choice is
-  made before any of them initializes. When one does:
-  - one alternative enabled: it gets that one;
-  - none enabled: a required dependent fails (`none of its alternatives (RedisCache,
-    MemoryCache) is enabled`), an `Optional<Cache>` gets `nullptr`;
-  - several enabled: `keel: Repository uses Cache: several of its alternatives are enabled
-    (only one may be): RedisCache, MemoryCache`, also for an `Optional<Cache>`.
-
-  The failures are `keel::Error`, thrown before the dependent's `init()` runs, with the
-  usual [rollback](lifecycle.md#failures-during-startup).
-- `Optional<All<Cache>>` gets the enabled ones. `All<Cache>` doesn't compile when every
-  provider is an alternative, since they may all be off (`OnlyConditionalProviders`).
-- At the root, `app.getComponent<Cache>()` and `run(&Cache::f)` work after `init()` (they
-  get the enabled one); before `init()`, `getComponent<Cache>()` throws `keel::Error`.
-- A single `Alternative<I>` is allowed (a test composition may compose just one): a
-  provider that configuration may turn off, for dependents that must have it. They fail at
-  startup if it is off. This (also a component that derives from `Alternative<Self>`,
-  required as `Self`) is the only way to require a conditional component; a required
-  dependency on a concrete alternative (`Component<RedisCache>`) is `RequiredConditional`.
-
-## `keel::Conditional`: a component that may be off
-
-Derive from `keel::Conditional` too, and override `enabled()`:
+A choice lists its options and decides between them, once the components it reads are
+up. Only the option picked is built:
 
 ```cpp
-class Uplink : public keel::Component<Config, Recorder>, public keel::Conditional {
-    bool enabled() const override { return !getComponent<Config>().uplinkUrl().empty(); }
-    void start() override;  // only called if enabled
-};
-```
+using Redis = keel::Bundle<RedisCache, RedisConnection>;  // an option may bring its own dependencies
 
-- `enabled()` is asked **once, just before the component's `init()`**, on the same thread
-  (its own thread with `keel::AsyncInit`). Its dependencies are initialized by then, so it
-  can use them (typically a `Config`).
-- If it returns `false`, the component is **disabled**: none of its hooks run. It is still
-  constructed and destroyed, so keep constructors cheap.
-- Throw from `enabled()` to abort startup, as from `init()`.
-- The override must be `bool enabled() const`. Another signature (no `const`) doesn't
-  override it, and the component stays abstract: `AbstractComponent`, at compile time.
-- Derive publicly, once. Privately (the default for a `class`) or twice is
-  `InaccessibleBase<C, keel::Conditional>`.
-- Only components that derive from `keel::Conditional` are asked. A component that has an
-  `enabled()` of its own for another purpose keeps it: keel never calls it.
-- An interface that declares its own `virtual bool enabled() const`, implemented by a
-  component that also derives from `keel::Conditional`, shares one override with it.
-
-**Nothing may require a conditional component, except through `keel::Alternative<I>`,
-whose choice is checked at startup.** Dependents declare it so that they work without it,
-and the compiler checks that they do:
-
-| Dependent declares | Result |
-|---|---|
-| `Optional<Uplink>` | `findComponent<Uplink>()` returns `nullptr` while Uplink is disabled |
-| `After<Uplink>` | ordering only, as usual |
-| `After<All<I>>` (Uplink provides `I`) | ordering only, after Uplink too |
-| `Optional<All<I>>` (Uplink provides `I`) | Uplink is left out of `getAll<I>()`, which may become empty |
-| `All<I>` | Uplink is left out of `getAll<I>()`; compiles only if some provider of `I` isn't conditional (`OnlyConditionalProviders`), so the list is never empty |
-| `Uplink` (required) | compile error: `RequiredConditional<Dashboard, Uplink, Uplink>` |
-| `I`, provided only by Uplink (a `Provides<I>` base) | compile error: `RequiredConditional<Writer, I, Uplink>` |
-| `I`, provided by `Alternative<I>`s | the enabled one; checked at startup (see above) |
-
-This holds for a conditional dependent too: if `Recorder` were conditional, the
-conditional `Uplink` above couldn't require it (each may be off on its own). It uses it
-through `Optional<Recorder>` instead, and decides in `enabled()` or `init()`:
-
-```cpp
-class Uplink : public keel::Component<Config, keel::Optional<Recorder>>, public keel::Conditional {
-    bool enabled() const override {
-        return findComponent<Recorder>() != nullptr && !getComponent<Config>().uplinkUrl().empty();
+struct CacheChoice : keel::Choice<Redis, MemoryCache> {
+    static Pick choose(const Config& config) {
+        if (config.cache() == "redis") return pick<Redis>();
+        if (config.cache() == "memory") return pick<MemoryCache>();
+        throw std::runtime_error("unknown cache '" + config.cache() + "'");
     }
-    void init() override { recorder_ = findComponent<Recorder>(); }  // not nullptr: enabled() checked
-    Recorder* recorder_ = nullptr;
 };
+
+class Repository : public keel::Component<Cache> { /* ... */ };  // doesn't know there was a choice
+
+using Service = keel::App<keel::Boot<CliArgs, Config>, Repository, CacheChoice, Logger>;
 ```
 
-The composition root may still get a conditional component with `app.getComponent<T>()`,
-e.g. to configure it before `init()`; after `init()`, a disabled one throws `keel::Error`.
-`run(&T::f)` on a conditional `T` doesn't compile (`RunTargetConditional`): call it from
-a lambda that checks first.
+`RedisCache` and `MemoryCache` are ordinary components with `keel::Provides<Cache>`, the
+same ones a build-time composition would list. The complete program is
+[examples/runtime_choices.cpp](../examples/runtime_choices.cpp).
 
-## Turning a feature off: which tool to use
+### `keel::Boot<...>`
 
-To remove a component in some configurations, pick the tool by **how the components that
-use it declare it**:
+- Lists the components the choices read. keel builds and initializes them first, before
+  anything else is even constructed.
+- A boot component may only depend on boot components (`BootDependsOnMain`).
+- Everything in `keel::Boot<...>` must be read by some `choose()`, directly or through its
+  dependencies (`BootNotNeeded`). It is for the decisions, not for whatever should come up
+  early; without a choice, it is an error.
+- List it once (`BootListedTwice`). Bundles inside it are expanded.
 
-| Dependents declare | Do this | Effect |
+### `keel::Choice<Options...>`
+
+- A class that derives from `keel::Choice<Options...>`, listed in `App<...>` like a
+  component. It is not a component: keel never constructs it.
+- Each option is a component, a `keel::Bundle<...>` of components, or `keel::None` (nothing).
+  Each option is listed once, and a choice or `keel::Boot<...>` can't be one
+  (`InvalidOption`).
+- It defines one `static Pick choose(const T&...)`: static, not a template, not
+  overloaded, returning `Pick` (`BadChoose`). Its parameters are what the decision reads;
+  each must be a boot component, or an interface exactly one boot component provides
+  (`ChooseReadsOutsideBoot`). A `choose()` with no parameters reads nothing.
+- `pick<Option>()` makes the `Pick`, for an option exactly as listed; another type
+  doesn't compile. A value that matches no option is the place to throw, with your own
+  message.
+- Several choices in one App are independent; each `choose()` is called once.
+
+### What exists
+
+**In the main list or `keel::Boot<...>`, a component is always there. Inside an option, it
+is there exactly when that option is picked.** A component in several options (of the
+same choice or of different ones) is built once if any of them is picked. A component may
+not be both in an option and listed elsewhere (`ListedAndOption`).
+
+The compiler checks every dependency against that rule, for every run in which the
+component that declares it exists:
+
+| A component declares | on something that is | Result |
 |---|---|---|
-| nothing, `Optional<X>`, `After<X>`, `Optional<All<I>>`, or `All<I>` with a provider that is always there | make `X` a `keel::Conditional` | X never runs; `findComponent` gives `nullptr`; `getAll` skips it |
-| `I` (a required interface) | add a do-nothing implementation; in a factory, create it when the feature is off (or make both `Alternative<I>` with opposite `enabled()`) | dependents keep calling `I`; the stub ignores the calls (the *null object* pattern) |
-| the concrete `X` (required) | change the dependents to `Optional<X>`, or introduce an interface | the compiler won't let a required `X` be conditional |
+| `T` (required) | always there, or in the same option as the component | fine |
+| `T` (required) | provided by every option of one choice (`Cache` above) | fine: the one picked |
+| `T` (required) | only in some options | compile error: `NotInEveryRun<C, T, Choice>` |
+| `Optional<T>` | only in some options | `findComponent<T>()` returns `nullptr` when not picked |
+| `All<I>` | providers only in some options | `NotInEveryRun`; `Optional<All<I>>` may be empty |
+| `Optional<All<I>>`, `After<T>`, `After<All<I>>` | anywhere | only what was built |
+| `T`, `Optional<T>` or `After<T>` | provided by two things that can exist together | `AmbiguousDependency` |
 
-The stub version with a factory, for an uplink that is off when the device is offline:
+A component inside an option may require what the same option brings: `RedisCache`
+requires `RedisConnection`, and both are in `Redis`.
+
+### What happens at runtime
+
+An App with choices constructs only its boot components. Then `init()`:
+
+1. initializes `keel::Boot<...>`, in dependency order;
+2. calls each choice's `choose()` with the boot components;
+3. constructs what is always there and the members of the options picked, in dependency
+   order;
+4. initializes them.
+
+`start()`, `stop()` and `deinit()` cover both parts as one application. A failure anywhere
+rolls back what was initialized, boot included; a `choose()` that throws leaves nothing
+else constructed. The [lifecycle](lifecycle.md#failures-during-startup) is otherwise the
+usual one.
+
+The App keeps its constructor arguments for the components built in `init()`: an lvalue
+by reference (it must outlive `init()`), an rvalue by value.
+
+At the root, `app.getComponent<T>()` before `init()` works for boot components (to
+configure them); for anything else it throws `keel::Error` ("call it after init()").
+After `init()`, it throws for a component in an option that wasn't picked.
+`run(&T::f)` on a `T` that exists only in some options doesn't compile
+(`RunTargetNotInEveryRun`): call it from a lambda that looks it up first.
+
+Introspection: `initOrder()` lists every component that may exist, boot first. `timings()`
+has only those built. `toDot()` marks boot components (`boot`), option members
+(`option of CacheChoice`), and, after `init()`, the members not picked, in gray
+(`(not picked)`).
+
+## Turning a feature off
+
+A feature that is off in some configurations is a choice with an empty option:
 
 ```cpp
-struct Uplink {
-    virtual ~Uplink() = default;
-    virtual void send(const Sample&) = 0;
+struct TelemetryChoice : keel::Choice<Telemetry, keel::None> {
+    static Pick choose(const Flags& flags) { return flags.telemetry ? pick<Telemetry>() : pick<keel::None>(); }
 };
 
-class NetworkUplink : public Uplink { /* the real upload */ };
-class NullUplink : public Uplink {
+class Service : public keel::Component<keel::Optional<Telemetry>> { /* findComponent may be nullptr */ };
+```
+
+That works when nothing requires `Telemetry`. When something requires an interface the
+feature provides, and "do nothing" is a correct implementation of it (drop uploads, skip
+metrics), make the do-nothing one an option too:
+
+```cpp
+class NullUplink : public keel::Component<>, public keel::Provides<Uplink>, public Uplink {
     void send(const Sample&) override {}  // drop
 };
 
-class UplinkComponent : public keel::Component<Config, Network>, public keel::Provides<Uplink>, public Uplink {
-    void send(const Sample& sample) override { impl_->send(sample); }
-    void init() override {
-        if (getComponent<Config>().online()) {
-            impl_ = std::make_unique<NetworkUplink>(getComponent<Network>());
-        } else {
-            impl_ = std::make_unique<NullUplink>();
-        }
+struct UplinkChoice : keel::Choice<keel::Bundle<NetworkUplink, Network>, NullUplink> {
+    static Pick choose(const Config& config) {
+        return config.online() ? pick<keel::Bundle<NetworkUplink, Network>>() : pick<NullUplink>();
     }
-    std::unique_ptr<Uplink> impl_;
 };
 
 class Recorder : public keel::Component<Uplink> { /* ... */ };  // unchanged either way
 ```
 
-`Network` is composed and initialized even when offline (the factory declares it). If
-that matters, make the two uplinks components, `Alternative<Uplink>` and
-`keel::Conditional` each: then `NetworkUplink` can list `Optional<Network>`, and the
-`init()` of a `Network` that is conditional itself, off when offline, never runs (it is
-still constructed).
+That's the *null object* pattern. When doing nothing would be wrong (a `Storage` that
+pretends to save), dependents should declare `Optional<>` and decide what to do.
 
-Keep in mind:
-
-- **It's still compiled in.** A disabled component is constructed, its code is in the
-  binary, and its dependencies must still be composed. To leave a feature out of the
-  binary, use a different composition
-  ([Several compositions in one program](composition.md#several-compositions-in-one-program)).
-- **Prefer `Optional<X>` when dependents can genuinely do without X.** A stub is for when
-  "do nothing" is a correct implementation of the interface (drop uploads, skip metrics),
-  so that dependents don't need to check.
-- A disabled component's methods can still be called, through a reference taken before
-  `init()`. If such a method looks up a dependency, it throws `keel::Error`.
+Keep in mind: **an option that isn't picked is still compiled in.** Its code is in the
+binary. To leave a feature out of the binary, use a different composition
+([Several compositions in one program](composition.md#several-compositions-in-one-program)).

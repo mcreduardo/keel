@@ -58,8 +58,8 @@ static_assert(ServerApp::initOrder()[0] == "Config");
 static_assert(ServerApp::initOrder().back() == keel::typeName<HttpServer>());
 ```
 
-It includes components that configuration may turn off (a `keel::Conditional`'s
-`enabled()` is asked at runtime); `timings()` shows what actually ran. Construction
+It includes every component that may exist, the options of every choice too, with
+`keel::Boot<...>` first; `timings()` shows what actually ran. Construction
 follows the same order; `stop()`, `deinit()` and destruction run in reverse.
 
 **Names** are `keel::typeName<T>()`: the type as the compiler spells it (`Logger`,
@@ -96,7 +96,7 @@ deinit Database       15.0 ms
   and `deinit()` call that ran, measured with `std::chrono::steady_clock`, in the order the
   calls finished.
 - A call that threw has `failed` set, followed by the rollback's calls.
-- A `keel::Conditional`'s `enabled()` isn't timed, and a disabled component has no entries.
+- A choice's `choose()` isn't timed, and an option that wasn't picked has no entries.
 - Recording is always on and never allocates after `init()` (which reserves room for
   every call).
 - The span holds the entries recorded when you called `timings()`; call it again later for
@@ -109,8 +109,9 @@ deinit Database       15.0 ms
 std::ofstream("graph.dot") << app.toDot();  // then: dot -Tsvg graph.dot -o graph.svg
 ```
 
-One box per component, in init order, listing the interfaces it provides ("provides I",
-"alternative I") and its async base classes ("async init", "async start"). Only interfaces that some
+One box per component, in init order, listing the interfaces it provides ("provides I"),
+"boot" for a component of `keel::Boot<...>`, "option of C" for a member of an option of the
+choice `C`, and its async base classes ("async init", "async start"). Only interfaces that some
 component of the app refers to are listed: `keel::Provides<I>` is a base class, and keel
 can't list a class's bases, only ask about the interfaces it knows. One arrow per ordering
 edge, from a component to the component it comes after; dependencies are drawn to the
@@ -123,8 +124,8 @@ right, so init order reads right to left.
 - an arrow that resolves through an interface is labelled with the interface;
 - two entries that resolve to the same component (`T`, and an interface `T` provides) give
   two arrows;
-- after `init()`, disabled components are gray and marked "(disabled)"; their arrows are
-  still drawn.
+- after `init()`, the members of options that weren't picked are gray and marked "(not
+  picked)"; their arrows are still drawn.
 
 `examples/introspection.cpp dot` prints one.
 

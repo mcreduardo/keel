@@ -101,10 +101,9 @@ A robot variant without a front IMU then fails to compile, naming `Odometry` and
 
 When dependents require an interface and the feature must be off in some configurations,
 provide a do-nothing implementation of the interface (drop uploads, skip metrics), and let
-one component create the real one or the do-nothing one from configuration. Dependents
-keep calling the interface either way. The example, and when to use
-`keel::Alternative<I>` instead, are in
-[Decisions at runtime](runtime-decisions.md#turning-a-feature-off-which-tool-to-use).
+one component create the real one or the do-nothing one from configuration, or make both
+options of a `keel::Choice<...>`. Dependents keep calling the interface either way. The
+example is in [Decisions at runtime](runtime-decisions.md#turning-a-feature-off).
 
 ## Fakes for tests
 

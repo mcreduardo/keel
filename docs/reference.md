@@ -27,17 +27,15 @@ What a component is goes in its other base classes:
 | | |
 |---|---|
 | `public keel::Provides<I>` | implements the interface `I` (derive from `I` publicly too); one per interface. Checked only for an `I` something refers to |
-| `public keel::Alternative<I>` | implements `I`, one of several chosen at runtime (derive from `I` and `keel::Conditional` too). Checked like `Provides<I>`, except that it must always be a `keel::Conditional` |
-| `public keel::Conditional` | configuration may turn it off (`bool enabled() const`) |
-| `public keel::AsyncInit` | `init()` (and a `keel::Conditional`'s `enabled()`) on a thread of their own |
+| `public keel::AsyncInit` | `init()` on a thread of its own |
 | `public keel::AsyncStart` | `start()` on a thread of its own |
 
 The listed types may be incomplete in the component's header. Details:
 [Dependencies and interfaces](dependencies.md), [Async startup](async.md).
 
-A component that configuration may turn off also derives from `keel::Conditional`
-(publicly) and overrides `bool enabled() const`. Nothing may require it: dependents list
-`Optional<T>`, `After<T>`, `Optional<All<I>>` or `After<All<I>>`. Details:
+Components that exist only in some configurations are options of a `keel::Choice<...>`
+(see Composing below). Nothing may require them unless it is sure to have one: dependents
+list `Optional<T>`, `After<T>`, `Optional<All<I>>` or `After<All<I>>`. Details:
 [Decisions at runtime](runtime-decisions.md).
 
 ### Inside a component
@@ -46,21 +44,14 @@ A component that configuration may turn off also derives from `keel::Conditional
 |---|---|
 | `T& getComponent<T>() const` | a required dependency (protected) |
 | `T* findComponent<T>() const` | an optional dependency, or `nullptr` (protected) |
-| `std::vector<I*> getAll<I>() const` | the providers of `I`, in init order, without disabled ones (protected) |
+| `std::vector<I*> getAll<I>() const` | the providers of `I` that were built, in init order (protected) |
 | `std::string_view componentName() const noexcept` | this component's name (public) |
 | `virtual void init()`, `virtual void start()` | lifecycle hooks, may throw (default: nothing) |
 | `virtual void stop() noexcept`, `virtual void deinit() noexcept` | lifecycle hooks, must not throw (default: nothing) |
 
-On a `keel::Conditional`:
-
-| | |
-|---|---|
-| `virtual bool enabled() const = 0` | `false` turns the component off; asked once, just before its `init()` (protected) |
-
-The accessors work from `init()` on (and from `enabled()`), until the component's own
+The accessors work from `init()` on, until the component's own
 `deinit()` has run. `componentName()` is empty until the component is part of an App (in
-its constructor, for instance). Details: [Lifecycle](lifecycle.md),
-[Decisions at runtime](runtime-decisions.md).
+its constructor, for instance). Details: [Lifecycle](lifecycle.md).
 
 ### Composing
 
@@ -69,6 +60,9 @@ its constructor, for instance). Details: [Lifecycle](lifecycle.md),
 | `keel::compose<Cs...>(args...)` | returns a `keel::App<Cs...>`; `args` go to every component constructible from them |
 | `keel::App<Cs...>` | the composed application (`Cs` may include bundles); not copyable or movable |
 | `keel::Bundle<Cs...>` | a named group of components |
+| `keel::Boot<Cs...>` | listed in `App<...>`: components built and initialized before any choice; each is read by some `choose()` |
+| `keel::Choice<Options...>` | base class of a decision, listed in `App<...>`: defines `static Pick choose(const T&...)` (each `T` a boot component) returning `pick<Option>()`; only the option picked is built |
+| `keel::None` | the empty option of a choice |
 | `keel::requireValid<Cs...>` | `true`, or the compile error `compose<Cs...>` would give |
 | `keel::isValid<Cs...>` | `true` or `false`, never a compile error |
 | `keel::run<AppType>(fn, args...)` | constructs `AppType(args...)`, calls `run(fn)`, returns its result by value |
@@ -79,14 +73,14 @@ Details: [Composing an application](composition.md).
 
 | | |
 |---|---|
-| `void init()` | `init()` in init order (on a `keel::Conditional`, `enabled()` first); once |
+| `void init()` | `init()` in init order; with choices: `keel::Boot<...>`, the choices, then the rest is built and initialized; once |
 | `void start()` | `start()` in init order; once, after a successful `init()` |
 | `void stop() noexcept` | `stop()` in reverse order, if started |
 | `void deinit() noexcept` | stops if needed, then `deinit()` in reverse order; also run by the destructor |
 | `decltype(auto) run(fn)` | init, start, `fn`, stop, deinit; returns `fn`'s result. `fn`: no arguments, the App, or `&C::f` |
-| `T& getComponent<T>()` | a component, or the one provider of an interface (before `init()` too, except alternatives; after it, a disabled one throws) |
+| `T& getComponent<T>()` | a component, or the one provider of an interface (before `init()` too, except, with choices, what isn't in `keel::Boot<...>`; throws for an option not picked) |
 | `void disableAsyncForDebugging()` | run async components on the calling thread, in init order (for debugging); before `init()` |
-| `static constexpr std::array<std::string_view, N> initOrder()` | component names in init order |
+| `static constexpr std::array<std::string_view, N> initOrder()` | component names in init order (every option's included) |
 | `std::span<const keel::Timing> timings() const` | one entry per lifecycle call that ran |
 | `std::string toDot() const` | the dependency graph in Graphviz DOT format |
 
@@ -104,19 +98,15 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
 ## Guarantees at a glance
 
 - A component type exists **once** per application.
-- A component can reach only what it **declared**, and only from `init()` (or `enabled()`)
-  on.
-- What a component **requires** is always there: a missing provider, or one that
-  configuration may turn off (`keel::Conditional`), doesn't compile. The one runtime
-  check left is the choice among `Alternative<I>`s: exactly one enabled where an `I` is
-  required, at most one where it is optional.
+- A component can reach only what it **declared**, and only from `init()` on.
+- What a component **requires** is always there: a missing provider, or one that exists
+  only when some option is picked, doesn't compile. A choice picks exactly one option.
 - **Construction, init and start** follow dependency order; **stop, deinit and
   destruction** follow the reverse.
 - `start()` runs only after **every** component's `init()`.
 - A failed `init()` or `start()` rolls back what was done, in reverse, and rethrows the
   exception unchanged. `stop()` and `deinit()` can't throw.
-- `getAll<I>()` lists the enabled providers in init order; it is never empty for `All<I>`
-  (some provider isn't conditional).
+- `getAll<I>()` lists the providers built, in init order; it is never empty for `All<I>`.
 - Everything runs on the calling thread unless a component derives from `AsyncInit` or
   `AsyncStart`. Then components with no dependency path between them may run at the same
   time, and `stop()`/`deinit()` still run on the calling thread.
@@ -139,8 +129,8 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
   `toDot()` and error messages use the type name as the compiler spells it: anonymous
   namespaces, template arguments and spacing vary between Clang, GCC and MSVC.
 - **MSVC compile errors.** Most of keel's errors show the real types on MSVC too
-  (`MissingDependency<Server, Logger>`). A few, around bundles, `run(&C::f)` targets and
-  `Alternative<I>` without `Conditional`, may still show a type as an internal name, so
+  (`MissingDependency<Server, Logger>`). A few, around bundles and `run(&C::f)` targets,
+  may still show a type as an internal name, so
   keel's own compile-fail tests accept the diagnostic's name alone there.
 - **CMake.** Use `add_subdirectory` or `FetchContent`, or install keel and use
   `find_package(keel CONFIG)`; either way, link `keel::keel`. The installed package accepts
@@ -151,11 +141,11 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
 
 ## Limitations
 
-- **The set of components is fixed at compile time.** Configuration can switch components
-  off (`keel::Conditional`) or choose between implementations (`Alternative<>`), and `main()` can
-  choose between compositions. Components known only at runtime, such as plugins loaded
+- **The set of components is fixed at compile time.** Configuration can pick among options
+  (`keel::Choice<...>`), and `main()` can choose between compositions. Components known only at runtime, such as plugins loaded
   from a configuration file, are not supported.
-- **Constructor arguments go to every component that accepts them,** and a near miss (an
+- **Constructor arguments go to every component that accepts them,** and are kept until
+  `init()` in an App with choices (lvalues by reference). A near miss (an
   ambiguous constructor, one that takes only some of the arguments, a move-only argument)
   silently falls back to the default constructor. Give components distinctive parameter
   types, such as a settings struct.
@@ -171,9 +161,9 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
   symbols visible (default visibility) when an App spans shared libraries, or a type may
   get two identities.
 - **Interfaces nothing refers to are invisible.** keel can't list a class's base classes,
-  so it checks a `keel::Provides<I>` or `keel::Alternative<I>` only for an `I` that some
-  entry, `getComponent<I>()` or `run(&I::f)` refers to. Otherwise it isn't checked
-  (`NotDerivedFromInterface`, `InaccessibleBase`, `ProvidesAndAlternative`) and `toDot()`
+  so it checks a `keel::Provides<I>` only for an `I` that some entry, `getComponent<I>()` or
+  `run(&I::f)` refers to. Otherwise it isn't checked (`NotDerivedFromInterface`,
+  `InaccessibleBase`) and `toDot()`
   doesn't show it.
 - `getAll<I>()` returns a new vector per call (call it in `init()`), and the composition
   root has no `getAll`.

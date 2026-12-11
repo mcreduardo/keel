@@ -16,8 +16,8 @@ dependency graph:
 
 - **Each component comes after everything it depends on**: required dependencies,
   `Optional<T>` and `After<T>` when `T` is composed, every provider of an `All<I>` (or
-  `Optional<All<I>>`, `After<All<I>>`), and, for a dependency on an interface `I` with
-  `Alternative<I>` providers, every alternative.
+  `Optional<All<I>>`, `After<All<I>>`), including every option that may provide it.
+  `keel::Boot<...>` comes first.
 - **Components that don't depend on each other keep the order of the list.** Without
   [async components](async.md), the order is fully determined by the graph and the list,
   and the same on every run.
@@ -110,14 +110,12 @@ app.getComponent<Storage>();     // the one component that derives from keel::Pr
 ```
 
 - It works **before `init()`** too, so the root can configure a component before startup.
-  After `init()`, a [`keel::Conditional`](runtime-decisions.md#keelconditional-a-component-that-may-be-off)
-  component that is disabled throws `keel::Error`.
-- An interface whose providers are `keel::Alternative<I>`s is chosen by `init()`, so asking
-  for it before `init()` throws `keel::Error`. After `init()` you get the enabled one.
+  In an App with [choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building), only `keel::Boot<...>` is built before `init()`: anything
+  else throws `keel::Error` until then. After `init()`, a component of an option that wasn't
+  picked throws `keel::Error`.
 - A type the `App` doesn't have is a compile error (`NotInApp<T>`), and so is an interface
-  with two providers (`AmbiguousInterface<I, TypeList<...>>`, or `MixedProviders<...>` when
-  some derive from `Provides<I>` and others from `Alternative<I>`). So is a provider that
-  derives from `Provides<I>` or `Alternative<I>` but can't be used as an `I`
+  with two providers that can exist together (`AmbiguousInterface<I, TypeList<...>>`). So is
+  a provider that derives from `Provides<I>` but can't be used as an `I`
   (`NotDerivedFromInterface`, `InaccessibleBase`, ...).
 
 ## Grouping: `keel::Bundle<...>`
@@ -152,8 +150,8 @@ static_assert(!keel::isValid<Core, Http>);                     // Router needs a
 
 `requireValid` is true or the compile error `compose` would give. `isValid` is a plain
 `bool`. Put guards next to the compositions, and every variant is checked on every build,
-including variants that no binary of the current build uses. A `keel::Provides<I>` or
-`keel::Alternative<I>` is checked only for an `I` the composition refers to, so a broken one
+including variants that no binary of the current build uses. A `keel::Provides<I>` is checked
+only for an `I` the composition refers to, so a broken one
 that nothing uses passes the guards. More in
 [Inspecting and testing](inspection-and-testing.md#checking-compositions-requirevalid-and-isvalid).
 
