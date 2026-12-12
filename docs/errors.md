@@ -5,381 +5,530 @@
 ## At compile time
 
 Each mistake produces **one** error. The diagnostic is a class template named after the
-mistake, and its template arguments name the types involved. With Clang, the first line
-already says it:
+mistake, in `keel::detail`, and its template arguments name the types involved. With Clang,
+the first line already says it:
 
 ```
 error: static assertion failed due to requirement 'fixed<keel::detail::MissingDependency<Server, Logger>>':
 keel: missing dependency: the Component in MissingDependency<Component, Dependency> needs Dependency, and
-no composed component is or provides it.
+no component of the composition is or provides it.
 ```
 
-and the notes below it end with the line of your code that composed the App. Read the message as a sentence with the
-template parameters filled in: `Server` needs `Logger`.
+and the notes below it end with the line of your code that used the app type. Read the
+message as a sentence with the template parameters filled in: `Server` needs `Logger`.
 
 "One error" is per mistake *and* per place that runs into it: two components that both
-depend on an ambiguous interface give two errors, like an undeclared variable used twice.
-A mistake in a component's own list (a duplicate, an invalid entry) suppresses the errors
-its accessors would add for that type, so the list is the one error.
+depend on an ambiguous interface give two errors, like an undeclared variable used twice. A
+mistake in a component's own declarations (a duplicate, an invalid entry) suppresses the
+errors that would follow from it, so the declaration is the one error.
 
 [`examples/compile_errors.cpp`](../examples/compile_errors.cpp) triggers each diagnostic
-below: build it with `-DKEEL_ERROR=N` (the numbers in the headings).
+below: build it with `-DKEEL_ERROR=N`, the number in parentheses after each heading (the
+table at the top of the file lists them).
 
-### The `compose<...>` list
+In the examples, `App<...>` stands for `keel::app<keel::composition<...>>`, and the
+classes are complete unless said otherwise.
 
-**`NotAComponent<T>`** (1). `T` is in `compose<...>` but doesn't derive publicly, and once,
-from `keel::Component<...>`, or isn't defined at that point.
+### The composition's list
+
+**`NotAComponent<T>`** (1). `T` is in the composition but isn't a class keel can construct: not
+a class, not defined at that point, or one of keel's own markers in the wrong place
+(`keel::external<T>` belongs in the composition's top-level list, or a bundle listed there;
+not in `keel::boot<...>` or a choice's option).
 
 ```cpp
-struct Settings {};
-keel::compose<Settings, Config>();  // NotAComponent<Settings>
+struct Settings;  // declared, not defined
+using A = App<Settings, Config>;  // NotAComponent<Settings>
 ```
 
-Fix: derive from `keel::Component<...>`, include the definition, or remove it. (A
-`keel::Bundle` is expanded only when listed as is: not `const`, not through a class
-derived from it.)
+Fix: include the definition, move the marker, or remove it. A `keel::bundle<...>` is
+expanded only when listed as is, not through a class derived from it.
 
-**`DuplicateComponent<T>`** (2). `T` is listed more than once, counting the contents of
+**`DuplicateComponent<T>`** (2). `T` is listed more than once, counting the components of
 bundles.
 
 ```cpp
-using Core = keel::Bundle<Config, Logger>;
-using Diagnostics = keel::Bundle<Logger>;
-keel::compose<Core, Diagnostics>();  // DuplicateComponent<Logger>
+using Core = keel::bundle<Config, Logger>;
+using Diagnostics = keel::bundle<Logger>;
+using A = App<Core, Diagnostics>;  // DuplicateComponent<Logger>
 ```
 
-Fix: list it once. For overlapping groups, make the shared part its own bundle.
+Fix: list it once. For overlapping groups, make the shared part its own bundle. For two
+instances of one class, give each its own type
+([Patterns](patterns.md#several-instances-of-the-same-class)).
 
 **`AbstractComponent<T>`** (3). `T` has a pure virtual function, so it can't be created.
 
-Fix: compose the concrete subclass. If others depend on `T`, let `T` provide itself
-(`class T : public keel::Component<...>, public keel::Provides<T>`) so the subclass is
-found as `T`.
+Fix: compose the concrete class. If others depend on `T`, let `T` provide itself
+(`using provides = keel::implements<T>;`) so a subclass is found as `T`.
 
-**`EmptyComposition<>`** (4). `compose<>()`, or only empty bundles. Fix: list a component.
+**`EmptyComposition<>`** (4). The composition has no component: `keel::composition<>`, only
+empty bundles, or only externals. Fix: list a component.
 
 **`DuplicateBundle<B>`** (5). The bundle `B` is reached twice: listed twice, or also inside
 another bundle.
 
 ```cpp
-using Core = keel::Bundle<Config, Logger>;
-using Service = keel::Bundle<Core, DiskStorage>;
-keel::compose<Core, Service>();  // DuplicateBundle<keel::Bundle<Config, Logger>>
+using Core = keel::bundle<Config, Logger>;
+using Service = keel::bundle<Core, DiskStorage>;
+using A = App<Core, Service>;  // DuplicateBundle<keel::bundle<Config, Logger>>
 ```
 
 Fix: list it once.
 
-### A component's list
+### A component's declarations
 
-**`MissingDependency<C, D>`** (6). `C` requires `D`, and no composed component is or
-provides `D`.
+**`WrongDeclaration<C, Expected>`** (11). One of `C`'s nested aliases has the wrong kind:
+`dependencies` must be a `keel::uses<...>`, `ordering` a `keel::after<...>`, `provides` a
+`keel::implements<...>`, `lifecycle` a `keel::stages<...>`. `Expected` is the kind it
+needs, shown empty (`keel::uses<>`, `keel::after<>`, ...). A specialization of a trait
+(`keel::dependencies<C>`, `keel::ordering<C>`, `keel::provides<C>`, `keel::lifecycle<C>`)
+must derive from the matching kind.
 
 ```cpp
-class Server : public keel::Component<Logger> {};
-keel::compose<Server, Config>();  // MissingDependency<Server, Logger>
+struct Server {
+    using provides = keel::uses<Config>;  // WrongDeclaration<Server, keel::implements<>>
+};
 ```
 
-Fix: compose `D` (or a provider of it), or make the dependency `keel::Optional<D>`.
+Fix: use the kind the alias takes. What a class uses goes in `dependencies`, what it is in
+`provides`.
+
+**`PrivateDeclaration<C>`**. `C` declares `dependencies`, `ordering`, `provides` or
+`lifecycle` where keel can't read it: private or protected, the default in a `class`.
+
+```cpp
+class Server {
+    using dependencies = keel::uses<Config>;  // private: PrivateDeclaration<Server>
+public:
+    explicit Server(dependencies d);
+};
+```
+
+Fix: declare them under `public:`. (keel can't see this in a `final` class; there it reads
+as no declaration.)
+
+**`ConstructorMismatch<C, Dependencies>`** (39). keel can't construct `C` the way it constructs
+components:
+
+- a class with `using dependencies = keel::uses<...>` needs a public constructor that takes
+  it, `explicit C(dependencies d)`;
+- a class whose dependencies are declared from outside (`keel::dependencies<C>`
+  specialized) needs a public constructor that takes each entry in order (`T&`, `T*` for
+  `keel::optional<T>`, `std::span<I* const>` for `keel::all<I>`);
+- any other class needs a public default constructor.
+
+```cpp
+struct Server {
+    using dependencies = keel::uses<Config>;
+    explicit Server(Config&);  // ConstructorMismatch<Server, keel::uses<Config>>
+};
+```
+
+Fix: take `dependencies`, and read the dependencies from it. For a class with no
+declarations, `Dependencies` is `keel::dependencies<C>`: add a default constructor, or
+declare what the constructor needs.
+
+**`ThrowingDestructor<C>`** (42). `C`'s destructor may throw (`noexcept(false)`, or a member's
+destructor that may). keel destroys components during unwinding, so a destructor must not
+throw. Fix: handle the failure inside; remove `noexcept(false)`.
+
+**`DuplicateDependency<C>`** (9). `C` lists a dependency twice across its `keel::uses<...>` and
+`keel::after<...>`. `T`, `keel::optional<T>`, `keel::all<T>` and
+`keel::optional<keel::all<T>>`, and `T` or `keel::all<T>` in `keel::after<...>`, all name
+`T`.
+
+```cpp
+struct Server {
+    using dependencies = keel::uses<Logger>;
+    using ordering = keel::after<Logger>;  // DuplicateDependency<Server>
+    explicit Server(dependencies);
+};
+```
+
+Fix: keep the one entry that says what you mean. A dependency already orders: `after<T>`
+next to `T` adds nothing.
+
+**`InvalidDependency<C, Entry>`** (8). An entry of `C`'s `keel::uses<...>` or `keel::after<...>`
+isn't a dependency:
+
+- a `keel::bundle<...>`. Fix: list the components it uses, each on its own; a bundle only
+  groups components for a composition.
+- `keel::all<keel::optional<I>>`. Fix: write `keel::optional<keel::all<I>>` for a list that
+  may be empty.
+- another keel declaration (`keel::implements<...>`, `keel::stages<...>`, ...). Fix: give it
+  its own alias.
+- a type no dependency can name: `T` in `T`, `keel::optional<T>` and `keel::all<T>` must be
+  a class type, not a reference, not `const` or `volatile`. Fix: name the plain class, e.g.
+  `keel::optional<Metrics>`. The constructor decides what it keeps as `const`.
+
+```cpp
+struct Server {
+    using dependencies = keel::uses<keel::optional<const Metrics>>;  // InvalidDependency<Server, keel::optional<const Metrics>>
+    explicit Server(dependencies);
+};
+```
+
+**`OrderingInUses<C, keel::after<T>>`** (17). `C` lists `keel::after<...>` inside its
+`keel::uses<...>`. Fix: move it to `using ordering = keel::after<...>;`.
+
+### Dependencies
+
+**`MissingDependency<C, T>`** (6). `C` requires `T`, and no component of the composition is or
+provides `T`.
+
+```cpp
+struct Server {
+    using dependencies = keel::uses<Logger>;
+    explicit Server(dependencies);
+};
+using A = App<Server, Config>;  // MissingDependency<Server, Logger>
+```
+
+Fix: compose `T` (or a provider of it), or make the dependency `keel::optional<T>`.
 
 **`DependencyCycle<TypeList<...>>`** (7). The listed components depend on each other in a
 cycle. Only the components *on* a cycle are named, not those that merely depend on it.
 
 ```cpp
-class Q;
-class R;
-class P : public keel::Component<Q> {};
-class Q : public keel::Component<R> {};
-class R : public keel::Component<P> {};
-class Outside : public keel::Component<P> {};
-keel::compose<Outside, P, Q, R>();  // DependencyCycle<TypeList<P, Q, R>>
+struct Q;
+struct R;
+struct P { using dependencies = keel::uses<Q>; explicit P(dependencies); };
+struct Q { using dependencies = keel::uses<R>; explicit Q(dependencies); };
+struct R { using ordering = keel::after<P>; };
+struct Outside { using dependencies = keel::uses<P>; explicit Outside(dependencies); };
+using A = App<Outside, P, Q, R>;  // DependencyCycle<TypeList<P, Q, R>>
 ```
 
 Fix: break the cycle. Usually one direction is a call that should be a callback or an
-interface owned by the lower component, or two components that should be one. Every kind
-of entry orders (required, `Optional`, `After`, `All`), so each can close a cycle.
+interface owned by the lower component, or two components that should be one. Every kind of
+entry orders (required, `optional`, `all`, `after`), so each can close a cycle.
 
-A component that provides `I` and lists `I` in any form (`I`, `Optional<I>`, `After<I>`,
-`All<I>`, `Optional<All<I>>`, `After<All<I>>`) depends on itself:
-`DependencyCycle<TypeList<C>>`, whatever the other providers of `I` (with a second
-provider it is a cycle, not `AmbiguousDependency`). Its subclasses inherit both. So does
-`After<C>` in `C` itself. An aggregator of `I` provides
-another interface instead (see
+A component that provides `I` and lists `I` in any form (`I`, `optional<I>`, `all<I>`,
+`optional<all<I>>`, `after<I>`, `after<all<I>>`) depends on itself:
+`DependencyCycle<TypeList<C>>`, whatever the other providers of `I` (with a second provider
+it is a cycle, not `AmbiguousDependency`). Its subclasses inherit both. So does `after<C>`
+in `C` itself. An aggregator of `I` provides another interface instead (see
 [Collections](dependencies.md#collections-keelalli-and-keeloptionalkeelalli)):
 
 ```cpp
-class AllChecks : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-keel::compose<AllChecks, Database>();  // DependencyCycle<TypeList<AllChecks>>
-
-class HealthSummary : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthReport>,
-                      public HealthReport {};  // fine
+struct AllChecks : HealthCheck {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    using provides = keel::implements<HealthCheck>;
+    explicit AllChecks(dependencies);
+};
+using A = App<AllChecks, Database>;  // DependencyCycle<TypeList<AllChecks>>
 ```
 
-**`InvalidDependency<C, Entry>`** (8). An entry of a component's list isn't a dependency:
-
-- a keel marker that is a base class: `keel::Provides<I>`, `keel::AsyncInit`,
-  `keel::AsyncStart`. Fix: inherit it next to `keel::Component<...>`:
-  `class S3Storage : public keel::Component<>, public keel::Provides<Storage>, public Storage`.
-  Dependents of `I` get no second error.
-- a `keel::Bundle<...>`. Fix: list the components it uses, each on its own; a bundle only
-  groups components for `compose<...>`.
-- `keel::All<keel::Optional<I>>`. Fix: write `keel::Optional<keel::All<I>>` for a list that
-  may be empty.
-- a type no dependency can name: not a class, `const` or `volatile`, a reference, or itself
-  a marker (`keel::Optional<keel::AsyncInit>`, `keel::After<keel::Optional<I>>`, ...). Fix: name
-  the plain class, e.g. `keel::Optional<Metrics>`. A dependency is accessed as `T&` or `T*`
-  already; constness is up to the code that uses it.
+**`AmbiguousDependency<C, I, TypeList<Providers...>>`** (12). `C` needs one `I` (it lists `I`,
+`optional<I>` or `after<I>`), and several components that are or provide it can exist at
+the same time: several in the main list, or one there and one in an option. (If `C` is one
+of them, it is a `DependencyCycle` instead.) Providers in different options of one choice
+are fine: only one is built.
 
 ```cpp
-class Server : public keel::Component<keel::Optional<const Metrics>> {};  // InvalidDependency<Server, keel::Optional<const Metrics>>
-```
-
-Several invalid entries about one type (`keel::After<Core>` and `Core`, or the same entry
-twice) are one error, at the first. A lookup of that type adds no error; lookups of other
-types are checked as usual.
-
-**A dependency listed twice** (9). `T`, `Optional<T>`, `After<T>`, `All<T>`,
-`Optional<All<T>>` and `After<All<T>>` all name `T`; two of them in one list is an error.
-
-```cpp
-class Server : public keel::Component<Logger, keel::Optional<Logger>> {};
-// keel: a dependency is listed twice in keel::Component<...> (T, keel::Optional<T>, ...)
-```
-
-Fix: keep the one entry that says what you mean.
-
-### Interfaces and collections
-
-**`NotDerivedFromInterface<C, I>`** (10). `C` derives from `keel::Provides<I>`, but
-doesn't derive from `I` publicly and unambiguously, or `I` isn't defined at that point.
-
-```cpp
-class Archive : public keel::Component<>, public keel::Provides<Storage> {};  // forgot ", public Storage"
-class Service : public keel::Component<Storage> {};
-keel::compose<Service, Archive>();  // NotDerivedFromInterface<Archive, Storage>
-```
-
-Fix: derive publicly from `I`.
-
-keel can't list a class's base classes (C++20 has no reflection), so it checks a
-`keel::Provides<I>` only when something refers to `I`: a
-dependency of a composed component, or the root's `getComponent<I>()` or `run(&I::f)`. A
-provider of an interface nothing uses isn't checked. The error is reported once per
-mistaken provider, at the first dependency on `I` (in `compose<...>` order), and the other
-dependencies on `I` aren't reported as missing or ambiguous: that follows from the mistake.
-`InaccessibleBase` (11) on a `keel::Provides<I>` base works the same way.
-
-**`InaccessibleBase<C, Base>`** (11). `C` derives from one of keel's base classes
-(`keel::Provides<I>`, `keel::AsyncInit`, `keel::AsyncStart`) privately (the default for a `class`), protectedly, or more than once
-(itself and through a base that has it already), so keel can't see it.
-
-```cpp
-class S3Storage : public keel::Component<>, keel::Provides<Storage>, public Storage {};
-class Service : public keel::Component<Storage> {};
-keel::compose<Service, S3Storage>();  // InaccessibleBase<S3Storage, keel::Provides<Storage>>
-```
-
-Fix: derive from it publicly, once; if a base class already derives from it, don't derive
-from it again (a subclass inherits it). `keel::AsyncInit` and `keel::AsyncStart` are
-checked for every composed component; `Provides<I>` only for an `I` something refers to.
-
-**`AmbiguousDependency<C, I, TypeList<Providers...>>`** (12). `C` needs one `I` (it lists
-`I`, `Optional<I>` or `After<I>`), and several components that are or provide it can exist
-at the same time: several in the main list, or one there and one in an option. (If `C` is
-one of them, it is a `DependencyCycle` instead.) Providers in different options of one
-choice are fine: only one is built.
-
-```cpp
-class Service : public keel::Component<Storage> {};
-keel::compose<Service, DiskStorage, MemoryStorage>();
+struct Service {
+    using dependencies = keel::uses<Storage>;
+    explicit Service(dependencies);
+};
+using A = App<Service, DiskStorage, MemoryStorage>;
 // AmbiguousDependency<Service, Storage, TypeList<DiskStorage, MemoryStorage>>
 ```
 
-Fix, depending on what you mean: compose only one; depend on the one you want by its
-own type (or a [role interface](patterns.md#picking-one-of-several-providers-role-interfaces));
-use every provider with `keel::All<I>` (come after every provider with
-`keel::After<keel::All<I>>`); or let configuration choose: make them options of one
-`keel::Choice<...>` (or create the configured one in a single component: see
+Fix, depending on what you mean: compose only one; depend on the one you want by its own
+type (or a [role interface](patterns.md#picking-one-of-several-providers-role-interfaces));
+use every provider with `keel::all<I>` (come after every provider with
+`keel::after<keel::all<I>>`); or let configuration choose: make them options of one
+`keel::choice<...>` (or create the configured one in a single component: see
 [Decisions at runtime](runtime-decisions.md)).
 
-**`UndeclaredProvider<C, T, Derived>`** (13). `C` depends on `T` (required, `Optional`,
-`After`, `All`, `Optional<All>` or `After<All>`), and `Derived` derives from `T` without
-providing it.
-keel matches exact types, so `Derived` would never be found: a missing dependency, or a
-component silently left out of `All<T>`.
+**`UndeclaredProvider<C, T, Derived>`** (13). `C` depends on `T` (as `T`, `optional<T>`,
+`all<T>`, in `after<...>`, ...), and `Derived` derives from `T` without providing it. keel
+matches exact types, so `Derived` would never be found: a missing dependency, or a
+component silently left out of `all<T>`.
 
 ```cpp
-class PrometheusMetrics : public keel::Component<>, public Metrics {};
-class Server : public keel::Component<Metrics> {};
-keel::compose<Server, PrometheusMetrics>();  // UndeclaredProvider<Server, Metrics, PrometheusMetrics>
-
-class Clock : public keel::Component<> {};
-class FakeClock : public Clock {};
-class Service : public keel::Component<Clock> {};
-keel::compose<Service, FakeClock>();  // UndeclaredProvider<Service, Clock, FakeClock>
+struct PrometheusMetrics : Metrics {};
+struct Server {
+    using dependencies = keel::uses<Metrics>;
+    explicit Server(dependencies);
+};
+using A = App<Server, PrometheusMetrics>;  // UndeclaredProvider<Server, Metrics, PrometheusMetrics>
 ```
 
-Fix: derive `Derived` from `keel::Provides<T>` too (`public keel::Provides<T>`); if `T` is
-itself a component, compose `T`, or derive `T` from `keel::Provides<T>`
-(`class Clock : public keel::Component<>, public keel::Provides<Clock>`) so that its
-subclasses inherit it; or depend on `Derived`.
+Fix: declare it in `Derived`, `using provides = keel::implements<T>;`. If `T` is itself a
+component, compose `T`, or let `T` provide itself so that its subclasses inherit it; or
+depend on `Derived`.
 
-**`MissingProvider<C, I>`** (14). `C` lists `keel::All<I>`, which needs at least one
-provider, and no composed component is or provides `I`.
+**`MissingProvider<C, I>`** (14). `C` uses `keel::all<I>`, which needs at least one provider, and
+no component of the composition is or provides `I`.
 
-Fix: compose a provider, or depend on `keel::Optional<keel::All<I>>` if none is fine.
+Fix: compose a provider, or use `keel::optional<keel::all<I>>` if none is fine.
 
-**`keel::Provides<I>` with an `I` no dependency could name** (`keel::Provides<const
-Storage>`, `keel::Provides<int>`, a reference or a keel marker). It is rejected where the
-component is constructed, with the message `keel::Provides<I> needs an interface I that a
-dependency could name`. `I` may
-be incomplete (forward-declared). `keel::isValid` doesn't see it. Fix: name the plain
-class: `keel::Provides<Storage>`.
+**`NotDerivedFromInterface<C, I>`** (10). `C` lists `I` in its `keel::implements<...>` but
+doesn't derive from `I` publicly and unambiguously, or `I` isn't defined at that point.
 
-### Inside a component
+```cpp
+struct Archive {
+    using provides = keel::implements<Storage>;  // forgot ": public Storage"
+};
+struct Service {
+    using dependencies = keel::uses<Storage>;
+    explicit Service(dependencies);
+};
+using A = App<Service, Archive>;  // NotDerivedFromInterface<Archive, Storage>
+```
 
-These fire where the component's code is compiled, composed or not. The message says which
-accessor to use instead.
+Fix: derive publicly from `I` (`struct` bases are public by default, `class` bases
+private). keel checks every composed component, whether or not anything refers to `I`
+(`keel::component<C>` checks it too). The dependencies on `I` aren't also reported as
+missing or ambiguous: that follows from the mistake.
 
-| Mistake (number) | Message (shortened) | Fix |
+### Inside a constructor
+
+The accessors of `keel::uses<...>` check what was declared. These fire where the
+constructor is compiled, composed or not. The message says which accessor to use instead.
+`examples/compile_errors.cpp` has four of them: 15 (`get<T>()` on an undeclared `T`), 16
+(`get<T>()` on `optional<T>`), 18 (`find<T>()` on a required `T`) and 19 (`all<I>()` on a
+required `I`).
+
+| Mistake | Message | Fix |
 |---|---|---|
-| `getComponent<T>()` for a `T` the list doesn't name (15) | `getComponent<T>() requires T to be listed in this component's keel::Component<...>` | list `T` |
-| `getComponent<T>()` on `Optional<T>` (16) | `T is declared keel::Optional<T>; use findComponent<T>(), which may return nullptr` | `findComponent<T>()` |
-| `getComponent<T>()` on `After<T>` (17) | `T is declared keel::After<T>, which is ordering only; replace it with T to use T` | list `T` instead |
-| `findComponent<T>()` on a required `T` (18) | `T is a required dependency; use getComponent<T>(), which never returns nullptr` | `getComponent<T>()` |
-| `findComponent<T>()` without `Optional<T>` | `findComponent<T>() requires keel::Optional<T> in this component's keel::Component<...>` | list `Optional<T>` |
-| `getAll<I>()` on a required `I` (19), `Optional<I>` or `After<I>` | `I is a required dependency (one provider); use getComponent<I>(), or replace it with keel::All<I> ...` | `getComponent`/`findComponent`, or list `All<I>` |
-| `getAll<I>()` without `All<I>` | `getAll<I>() requires keel::All<I> or keel::Optional<keel::All<I>> ...` | list one of them |
-| `getComponent<T>()`/`findComponent<T>()` on `All<T>` | `T is declared keel::All<T> or keel::Optional<keel::All<T>>; use getAll<T>()` | `getAll<T>()` |
-| any accessor on `After<All<T>>` | `T is declared keel::After<keel::All<T>>, which is ordering only; replace it with keel::All<T> ...` | list `All<T>` (or `Optional<All<T>>`) and use `getAll<T>()` |
-| `getComponent<keel::AsyncInit>()` (also `Provides<I>`, `AsyncStart`; any accessor) | `keel::Provides<I>, keel::AsyncInit and keel::AsyncStart are base classes, not dependencies` | nothing to look up |
-| `stop()` without `noexcept` (20) | the compiler's own: `exception specification of overriding function is more lax than base version` | add `noexcept` |
-| a component whose destructor is `noexcept(false)` | the compiler's own: `exception specification of overriding function is more lax than base version` | handle the failure inside; remove `noexcept(false)` |
+| `d.get<T>()` for a `T` the list doesn't name | `get<T>() requires T in this class's keel::uses<...>` | list `T` |
+| `d.get<T>()` on `optional<T>` | `T is declared keel::optional<T>; use find<T>(), which may return nullptr` | `d.find<T>()` |
+| `d.get<T>()` or `d.find<T>()` on `all<T>` or `optional<all<T>>` | `T is declared keel::all<T> (or keel::optional<keel::all<T>>); use all<T>()` | `d.all<T>()` |
+| `d.find<T>()` on a required `T` | `T is a required dependency; use get<T>(), which never returns nullptr` | `d.get<T>()` |
+| `d.find<T>()` for a `T` the list doesn't name | `find<T>() requires keel::optional<T> in this class's keel::uses<...>` | list `optional<T>` |
+| `d.all<I>()` on a required `I` | `I is a required dependency (one provider); use get<I>(), or declare keel::all<I>` | `d.get<I>()`, or list `all<I>` |
+| `d.all<I>()` on `optional<I>` | `I is declared keel::optional<I> (at most one provider); use find<I>(), or declare keel::optional<keel::all<I>>` | `d.find<I>()`, or list `optional<all<I>>` |
+| `d.all<I>()` for an `I` the list doesn't name | `all<I>() requires keel::all<I> or keel::optional<keel::all<I>> in this class's keel::uses<...>` | list one of them |
+
+Each message starts with `keel:`. A type that is only in `keel::after<...>` isn't in `d`
+at all: to use it, move it to `keel::uses<...>`.
+
+### Stages
+
+**`StageNotInApp<S, TypeList<Components...>>`** (40). The listed components take part in the
+stage `S` (their `lifecycle`), and the app's lifecycle (its second template argument,
+`keel::stages<keel::start_stop>` by default) doesn't have `S`. One error per stage, naming
+every component that lists it.
+
+```cpp
+struct Arm {
+    using lifecycle = keel::stages<Home>;
+    void home();
+    void park() noexcept;
+};
+using A = App<Arm>;  // StageNotInApp<Home, TypeList<Arm>>: the app has only start_stop
+```
+
+Fix: add `S` to the app's `keel::stages<...>`
+(`keel::app<keel::composition<Arm>, keel::stages<Home>>`), or remove it from the
+components' lifecycles. The same applies to `keel::is_valid` and `keel::require_valid`,
+whose lifecycle defaults to `keel::stages<keel::start_stop>`.
+
+**`CannotDoStage<C, S>`** (20). `C` takes part in `S`, and `S::up(c)` or `S::down(c)` doesn't
+compile for it.
+
+```cpp
+struct Server {
+    using lifecycle = keel::stages<keel::start_stop>;
+    void start();
+    void stop();  // CannotDoStage<Server, keel::start_stop>: stop() must be noexcept
+};
+```
+
+Fix: give `C` what the stage calls (`keel::start_stop` needs `void start()` and
+`void stop() noexcept`), or remove the stage from its lifecycle. A stage written with
+`requires` clauses (see [Lifecycle](lifecycle.md#writing-a-stage)) gets this error instead
+of one inside its `up`.
+
+**`UndeclaredLifecycle<C, S>`** (41). `C` is written for keel (it declares `dependencies`,
+`ordering` or `provides`) and could do `S`, one of the app's stages (it has `start()` and
+`stop()`, say), but declares no `lifecycle`, so keel would never call them.
+
+```cpp
+struct Server {
+    using dependencies = keel::uses<Config>;
+    explicit Server(dependencies);
+    void start();
+    void stop() noexcept;  // UndeclaredLifecycle<Server, keel::start_stop>
+};
+```
+
+Fix: `using lifecycle = keel::stages<S>;`, or `using lifecycle = keel::stages<>;` if the
+functions aren't for keel.
+
+An app has at most 64 stages (a `static_assert`).
+
+### The app's template arguments and constructor
+
+**`OwnThreadNotComposed<C>`** (43). `keel::own_thread<...>` lists `C`, which isn't a component
+of the composition (an option of a choice counts). Fix: remove it from the policy, or
+compose it. `is_valid` and `require_valid` don't see the policy; the app does.
+
+**An unknown policy.** The app's third template argument isn't `keel::sequential`,
+`keel::own_thread<...>` or `keel::parallel`: a `static_assert`, `keel: the third template
+argument of keel::app is an execution policy: ...`.
+
+**Not a composition.** `keel::app<A, B>` where `A` isn't a `keel::composition<...>` or `B`
+isn't a `keel::stages<...>`: a `static_assert`,
+`keel::app<Composition, Lifecycle, Policy>: Composition is a keel::composition<...>,
+Lifecycle a keel::stages<...>`.
+
+**`ExternalsMismatch<TypeList<Expected...>, TypeList<Given...>>`** (44). The app's
+constructor was given other objects than the composition's `keel::external<T>` list.
+`Expected` is what the composition lists, in order; `Given` is what was passed. The
+constructor takes exactly those, in that order, as non-const lvalues (after
+`keel::disable_async_for_debugging`, if given), and nothing else. The same holds for the
+arguments of `keel::run<AppType>(fn, ...)` after `fn`.
+
+```cpp
+using A = keel::app<keel::composition<keel::external<CliArgs>, Logger>>;
+A app;  // ExternalsMismatch<TypeList<CliArgs>, TypeList<>>: args not passed
+```
+
+Fix: pass each external, in the order the composition lists them: `A app(args);`. A
+`const` object doesn't match; pass a non-const one.
+
+### Boot and choices
+
+[Choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building) are made once
+the components of `keel::boot<...>` are constructed; only the options picked are built. A
+component in the main list or `keel::boot<...>` is always there; in an option, exactly when
+that option is picked.
+
+**`NotInEveryRun<C, T, Choice>`** (29). `C` requires `T` (for `keel::all<T>`, at least one
+provider), and `T`, or every provider of it, is in options of `Choice` that may not be
+picked when `C` is there.
+
+```cpp
+struct UplinkChoice : keel::choice<Uplink, keel::none> {
+    static selection choose(const Config&);
+};
+struct Dashboard {
+    using dependencies = keel::uses<Uplink>;
+    explicit Dashboard(dependencies);
+};
+using A = App<keel::boot<Config>, Dashboard, UplinkChoice>;  // NotInEveryRun<Dashboard, Uplink, UplinkChoice>
+```
+
+Fix: use `keel::optional<T>` (or `keel::optional<keel::all<T>>`) and handle `nullptr`
+(none); put `T` or a provider of it in every option of `Choice` (a do-nothing one, if that
+is correct); or list it in the main list. A component inside an option may require what the
+same option brings.
+
+**`BootDependsOnMain<C, T>`** (30). `C` is in `keel::boot<...>`, which comes up before anything
+else, and depends on `T`, which is (or is provided by) a component outside it.
+
+Fix: move `T` into `keel::boot<...>` too, if a choice needs it, or move `C` out.
+
+**`BootNotNeeded<C>`** (31). `C` is in `keel::boot<...>`, but no choice's `choose()` reads it,
+directly or through its dependencies. That includes every boot component of a composition
+without a choice. Reported only when there is no other error.
+
+Fix: move `C` to the main list. `keel::boot<...>` holds what the choices need, and only
+that.
+
+**`BootListedTwice<>`** (32). `keel::boot<...>` appears more than once. Fix: list every boot
+component in one `keel::boot<...>`.
+
+**`BadChoose<Choice>`** (33). `Choice` has no usable `static selection choose(const T&...)`:
+missing, not static, a template, overloaded, returning something other than `selection`,
+or with a parameter that isn't a reference.
+
+```cpp
+struct StorageChoice : keel::choice<DiskStorage, MemoryStorage> {
+    static bool choose(const Config&);  // BadChoose<StorageChoice>: must return selection
+};
+```
+
+Fix: `static selection choose(const T&...)`, returning `select<Option>()`.
+
+**`ChooseReadsOutsideBoot<Choice, T>`** (34). `choose()` takes `T`, and `T` isn't a component of
+`keel::boot<...>` or an external (nor provided by exactly one of them). Choices are made
+before anything else is built.
+
+Fix: list `T` (or its provider) in `keel::boot<...>`.
+
+**`InvalidOption<Choice, Option>`** (35). An option is listed twice, or is itself a
+`keel::choice`, a `keel::boot<...>` or a `keel::external<T>`. Fix: an option is a
+component, a `keel::bundle<...>` of components, or `keel::none`, each listed once.
+
+**`ListedAndOption<Choice, C>`** (36). `C` is in an option of `Choice` and also in the main list
+or `keel::boot<...>`, where it is always built. Fix: keep one: in the option if it should
+exist only when the option is picked.
+
+**`select<X>()` with an `X` that isn't an option** (38). A `static_assert` in `select`:
+`keel: select<Option>() needs one of this keel::choice's options, as listed`. Fix: select an
+option as it is listed in `keel::choice<...>` (the bundle, not one of its components).
 
 ### The composition root
 
-**`NotInApp<T>`** (21). `app.getComponent<T>()` for a `T` that is neither a component of
-the App nor provided by one.
+**`NotInApp<T>`** (21). `app.get<T>()` or `app.find<T>()` for a `T` that is neither a component
+(or external) of the app nor provided by one.
 
-Fix: compose it. A component that derives from `T` must also derive from
-`keel::Provides<T>`. If a provider derives from `keel::Provides<T>` but can't be used as
-a `T`, and no component depends on `T`, the
-error is the provider's own (10 or 11) instead, here and for `run(&T::f)`.
+Fix: compose it. A component that derives from `T` must also declare it,
+`using provides = keel::implements<T>;`.
 
-**`AmbiguousInterface<I, TypeList<Providers...>>`** (22). `app.getComponent<I>()`, and
-several components provide `I`.
+**`AmbiguousInterface<I, TypeList<Providers...>>`** (22). `app.get<I>()` or `app.find<I>()`, and
+several components that can exist together provide `I`.
 
-Fix: get a specific one by its own type, or make them options of one `keel::Choice<...>`.
+Fix: get a specific one by its own type (if `I` itself is one of them, compose only one),
+or make them options of one `keel::choice<...>`.
 
-**`RunTargetNotComposed<C, F>`** (23). `run(&C::f)`, and `C` isn't composed nor provided.
-An inherited member function names its base class: `&Server::serve` may be
-`&Loop::serve`.
+**`RunTargetNotComposed<C, F>`** (23). `run(&C::f)`, and `C` is neither a component of the app
+nor provided by one. An inherited member function names its base class: `&Server::serve`
+may be `&Loop::serve`.
 
-Fix: compose `C`; for an inherited member, derive the component from
-`keel::Provides<Base>` too, or call it from a lambda.
+Fix: compose `C`; for an inherited member, declare the base,
+`using provides = keel::implements<Base>;`, or call it from a lambda.
 
-**`RunTargetAmbiguous<I, TypeList<Providers...>>`** (24). `run(&I::f)`, and several
-components provide `I`.
+**`RunTargetAmbiguous<I, TypeList<Providers...>>`** (24). `run(&I::f)`, and several components
+provide `I`.
 
 Fix: call it from a lambda on the one you want, or make them options of one
-`keel::Choice<...>`.
+`keel::choice<...>`.
+
+**`RunTargetNotInEveryRun<C, Choice>`** (37). `run(&C::f)`, and `C` exists only when some
+options of `Choice` are picked. Fix: call it from a lambda that looks it up first
+(`app.find<C>()` returns `nullptr` when it isn't built), or run a member function of a
+component that is always there.
 
 **`RunTargetNotCallable<F>`** (25). `run(&C::f)`, and `f` can't be called on a `C&` with no
 arguments (it takes parameters, or is `&&`-qualified).
 
 Fix: wrap the call in a lambda that passes the arguments.
 
-**`RunNotCallable<Fn>`** (26). `run(fn)`, and `fn` can be called neither with no arguments
-nor with the App. Fix: take nothing, or take the App (`ServerApp&`).
+**`RunNotCallable<Fn>`** (26). `run(fn)`, and `fn` can be called neither with no arguments nor
+with the app. Fix: take nothing, or take the app (`ServerApp&`).
 
-**`NotAnApp<T>`** (27). `keel::run<T>(...)` with a `T` that isn't a `keel::App<...>`. Fix:
-`keel::run<keel::App<...>>`, usually through an alias.
+**`NotAnApp<T>`** (27). `keel::run<T>(...)` with a `T` that isn't a `keel::app<...>`. Fix:
+`keel::run<keel::app<...>>`, usually through an alias.
 
-**`requireValid`** (28). A failing `static_assert(keel::requireValid<...>)` fails on the
+**A stage the app doesn't have.** `keel::testing::up<S>(app)` or `down<S>(app)` with an `S`
+that isn't one of the app's stages: a `static_assert`,
+`keel: the stage isn't one of this app's stages`.
+
+**`require_valid`** (28). A failing `static_assert(keel::require_valid<...>)` fails on the
 mistake's own named assertion (`static assertion failed due to requirement
-'fixed<keel::detail::MissingDependency<Server, Logger>>'`), not on the guard's `static_assert`.
+'fixed<keel::detail::MissingDependency<Server, Logger>>'`), not on the guard's
+`static_assert`.
 
-### Boot and choices
+## At runtime: `keel::error`
 
-[Choices](runtime-decisions.md#keelboot-and-keelchoice-decide-before-building) are made once
-the components of `keel::Boot<...>` are initialized; only the options picked are built. A
-component in the main list or `keel::Boot<...>` is always there; in an option, exactly when
-that option is picked.
-
-**`NotInEveryRun<C, T, Choice>`** (29). `C` requires `T` (for `keel::All<T>`, at least one
-provider), and `T`, or every provider of it, is in options of `Choice` that may not be
-picked when `C` is there.
-
-```cpp
-struct UplinkChoice : keel::Choice<Uplink, keel::None> { static Pick choose(const Config&); };
-class Dashboard : public keel::Component<Uplink> {};
-keel::compose<keel::Boot<Config>, Dashboard, UplinkChoice>();  // NotInEveryRun<Dashboard, Uplink, UplinkChoice>
-```
-
-Fix: depend on `keel::Optional<T>` (or `keel::Optional<keel::All<T>>`) and handle `nullptr`
-(none); put `T` or a provider of it in every option of `Choice` (a do-nothing one, if that is
-correct); or list it in the main list. A component inside an option may require what the
-same option brings.
-
-**`BootDependsOnMain<C, T>`** (30). `C` is in `keel::Boot<...>`, which comes up first, and
-depends on `T`, which is (or is provided by) a component outside it.
-
-Fix: move `T` into `keel::Boot<...>` too, if a choice needs it, or move `C` out.
-
-**`BootNotNeeded<C>`** (31). `C` is in `keel::Boot<...>`, but no `choose()` reads it,
-directly or through its dependencies. Also every boot component of an App without a choice.
-Reported only when there is no other error.
-
-Fix: move `C` to the main list. `keel::Boot<...>` holds what the choices need, and only that.
-
-**`BootListedTwice<>`** (32). Fix: list every boot component in one `keel::Boot<...>`.
-
-**`BadChoose<Choice>`** (33). `Choice` has no usable `static Pick choose(...)`: missing, not
-static, a template, overloaded, returning something other than `Pick`, or with a parameter
-that isn't a reference.
-
-```cpp
-struct StorageChoice : keel::Choice<DiskStorage, MemoryStorage> {
-    static bool choose(const Config&);  // BadChoose<StorageChoice>: must return Pick
-};
-```
-
-Fix: `static Pick choose(const T&...)`, returning `pick<Option>()`.
-
-**`ChooseReadsOutsideBoot<Choice, T>`** (34). `choose()` takes `T`, and `T` isn't a
-component of `keel::Boot<...>` (nor provided by exactly one there).
-
-Fix: list `T` (or its provider) in `keel::Boot<...>`.
-
-**`InvalidOption<Choice, Option>`** (35). An option is listed twice, or is itself a
-`keel::Choice` or `keel::Boot<...>`. Fix: an option is a component, a `keel::Bundle<...>`
-of components, or `keel::None`, each listed once.
-
-**`ListedAndOption<Choice, C>`** (36). `C` is in an option of `Choice` and also in the main
-list or `keel::Boot<...>`, where it is always built. Fix: keep one.
-
-**`RunTargetNotInEveryRun<C, Choice>`** (37). `run(&C::f)`, and `C` exists only when some
-options of `Choice` are picked. Fix: call it from a lambda that looks it up first
-(`app.getComponent<C>()` throws `keel::Error` when it isn't built), or run a member function
-of a component that is always there.
-
-**`pick<X>()` with an `X` that isn't an option** (38). A `static_assert` in `pick`: `keel:
-pick<Option>() needs one of this keel::Choice's options, as listed`. Fix: pick an option as
-it is listed in `keel::Choice<...>` (the bundle, not one of its components).
-
-## At runtime: `keel::Error`
-
-`keel::Error` derives from `std::logic_error`. Every message starts with `keel:`. It is
+`keel::error` derives from `std::logic_error`. Every message starts with `keel:`. It is
 thrown for:
 
 | Situation | Message (example) |
 |---|---|
-| a lookup in a component an App didn't construct (a unit test that constructs it directly) | `keel: getComponent<Logger>() called on a component that an App didn't construct` |
-| the root asks for a component of an option that wasn't picked | `keel: getComponent<Tls>(): not part of this run (it is in an option that wasn't picked)` |
-| `start()` while `start()` runs, twice, after `stop()`, after a failed `start()`, or `run()` after `start()` | `keel: start() can be called only once per App (no restart after stop())`, ... |
+| the root asks for a component of an option that wasn't picked | `keel: get<Tls>(): not part of this run (it is in an option that wasn't picked)` |
+| `run()` a second time (also after a failed one), or while a stage is up through `keel::testing` | `keel: run() can be called once per app, with no stage up` |
+| `keel::testing::up<S>` when `S` isn't the app's next stage | `keel: testing::up<Home>(): stages come up one at a time, in the app's order; it isn't the next one` |
+| `keel::testing::down<S>` when `S` isn't the last stage up | `keel: testing::down<Home>(): stages go down one at a time, in reverse order; it isn't the last one up` |
 
 No dependency problem is left to startup: which option a choice picks is up to its
 `choose()`, and what that throws propagates unchanged, after the usual
-[rollback](lifecycle.md#failures-during-startup). A thread for an async component
-that can't be created fails startup with `std::system_error`, not `keel::Error`. Exceptions thrown by your own
-components propagate unchanged, after the rollback.
+[rollback](lifecycle.md#failures-during-startup). A thread for an `own_thread` component
+that can't be created fails startup with `std::system_error`, not `keel::error`. Exceptions
+thrown by your own components propagate unchanged, after the rollback.

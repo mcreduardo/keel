@@ -2,138 +2,290 @@
 
 [keel](../README.md) › docs › Reference
 
-Everything is in namespace `keel`, in `keel.hpp`. Names in `keel::detail` are internal; they
-show up in compile errors, not in your code.
+Everything is in namespace `keel`, in `keel.hpp`. Public names are lowercase. Names in
+`keel::detail` are internal; they show up in compile errors (the diagnostics keep
+CamelCase names, such as `MissingDependency`), not in your code.
 
 ## API
 
 ### Declaring a component
 
-| | |
-|---|---|
-| `keel::Component<Entries...>` | Base class. Each entry is one of the rows below: a dependency, and nothing else. |
-| `T` | required dependency |
-| `keel::Optional<T>` | optional dependency |
-| `keel::After<T>` | ordering only |
-| `keel::All<I>` | every provider of `I`, at least one |
-| `keel::Optional<keel::All<I>>` | every provider of `I`, possibly none |
-| `keel::After<keel::All<I>>` | ordering only, after every provider of `I`, possibly none |
+A component is a class. It declares any of these nested aliases; all are optional.
 
-`T`, `Optional<T>` and `After<T>` name one `T`: two providers are an error. A provider of
-`I` can't list `I` in any form: that is a cycle, whatever the other providers.
+| Alias | Kind | Meaning |
+|---|---|---|
+| `using dependencies = keel::uses<E...>;` | `keel::uses` | what it uses; the constructor is `explicit C(dependencies d)` |
+| `using ordering = keel::after<E...>;` | `keel::after` | what it comes after, without access |
+| `using provides = keel::implements<I...>;` | `keel::implements` | the interfaces it can be found by; it derives from each publicly |
+| `using lifecycle = keel::stages<S...>;` | `keel::stages` | the stages it takes part in |
 
-What a component is goes in its other base classes:
-
-| | |
-|---|---|
-| `public keel::Provides<I>` | implements the interface `I` (derive from `I` publicly too); one per interface. Checked only for an `I` something refers to |
-| `public keel::AsyncInit` | its constructor on a thread of its own |
-| `public keel::AsyncStart` | `start()` on a thread of its own |
-
-The listed types may be incomplete in the component's header. Details:
-[Dependencies and interfaces](dependencies.md), [Async startup](async.md).
-
-Components that exist only in some configurations are options of a `keel::Choice<...>`
-(see Composing below). Nothing may require them unless it is sure to have one: dependents
-list `Optional<T>`, `After<T>`, `Optional<All<I>>` or `After<All<I>>`. Details:
-[Decisions at runtime](runtime-decisions.md).
-
-### Inside a component
-
-| | |
-|---|---|
-| `T& getComponent<T>() const` | a required dependency (protected) |
-| `T* findComponent<T>() const` | an optional dependency, or `nullptr` (protected) |
-| `std::vector<I*> getAll<I>() const` | the providers of `I` that were built, in init order (protected) |
-| `std::string_view componentName() const noexcept` | this component's name (public) |
-| `virtual void start()` | lifecycle hook, may throw (default: nothing) |
-| `virtual void stop() noexcept` | lifecycle hook, must not throw (default: nothing) |
-
-The constructor initializes the component and the destructor releases it. The accessors
-work from the constructor (member initializers included) to the destructor; in a component
-an App didn't construct, they throw `keel::Error` and `componentName()` is empty. Details:
+A class without `dependencies` is default-constructed. Nested aliases are inherited by
+subclasses. Details: [Dependencies and interfaces](dependencies.md),
 [Lifecycle](lifecycle.md).
+
+| Entry | In | Meaning | Read with |
+|---|---|---|---|
+| `T` | `uses` | required | `d.get<T>()`: `T&` |
+| `keel::optional<T>` | `uses` | optional | `d.find<T>()`: `T*`, `nullptr` if not built |
+| `keel::all<I>` | `uses` | every provider of `I`, at least one | `d.all<I>()`: `std::span<I* const>` |
+| `keel::optional<keel::all<I>>` | `uses` | every provider of `I`, possibly none | `d.all<I>()` |
+| `T` | `after` | ordering only, after `T` if it is built | |
+| `keel::all<I>` | `after` | ordering only, after every provider of `I`, possibly none | |
+
+`T`, `optional<T>` and `after<T>` name one `T`: two providers are an error. A provider of
+`I` can't list `I` in any form: that is a cycle, whatever the other providers. Types in
+`uses` and `after` may be incomplete in the component's header.
+
+#### `keel::uses<E...>`
+
+```cpp
+template <class... Entries>
+class uses {
+public:
+    uses(Handed<Entries>... entries) noexcept;  // T& for T, T* for optional<T>, std::span<I* const> for all<I>
+    template <class T> T& get() const noexcept;                   // T declared required
+    template <class T> T* find() const noexcept;                  // T declared optional<T>
+    template <class I> std::span<I* const> all() const noexcept;  // all<I> or optional<all<I>>
+};
+```
+
+- Each accessor `static_assert`s that the entry is declared that way; the message names the
+  right accessor.
+- The constructor takes one value per entry, in order, so a test writes
+  `C c({fakeA, nullptr, {}});`.
+- `keel::after<...>` as an entry is a `static_assert`.
+- What it hands out stays valid for the component's life: references and pointers to
+  components that outlive it, spans over arrays keel owns.
+
+#### Traits, for classes you can't change
+
+```cpp
+template <class C> struct dependencies : uses<> {};     // specialize: : keel::uses<...>
+template <class C> struct ordering : after<> {};        // specialize: : keel::after<...>
+template <class C> struct provides : implements<> {};   // specialize: : keel::implements<...>
+template <class C> struct lifecycle : stages<> {};      // specialize: : keel::stages<...>
+```
+
+A nested alias wins over the trait. A class whose `dependencies<C>` is specialized (and has
+no nested `dependencies`) is constructed with plain parameters, one per entry, in order
+(`T&`, `T*`, `std::span<I* const>`): a looser check. Details:
+[Classes you can't change](dependencies.md#classes-you-cant-change).
+
+#### `keel::component<C>`
+
+```cpp
+template <class C>
+concept component = /* ... */;
+```
+
+True for a class keel can construct on its own terms: a complete, non-abstract class,
+declarations of the right kinds, public derivation from each interface in its `provides`,
+a constructor matching them, a `noexcept` destructor.
+Whether its dependencies exist is the composition's check.
+
+### Stages
+
+| | |
+|---|---|
+| `keel::stages<S...>` | a component's stages (its `lifecycle`), or the app's stages in the order they come up |
+| `keel::start_stop` | `name` `"start_stop"`; `up(c)` calls `c.start()`, `down(c)` calls `c.stop()`, which must be `noexcept` |
+
+A stage is a type with `static constexpr std::string_view name`, `static void up(C&)` and
+`static void down(C&) noexcept`, usually constrained with `requires` (see
+[Writing a stage](lifecycle.md#writing-a-stage)). An app has at most 64 stages.
 
 ### Composing
 
 | | |
 |---|---|
-| `keel::compose<Cs...>(args...)` | returns a `keel::App<Cs...>`; `args` go to every component constructible from them |
-| `keel::disableAsyncForDebugging` | first argument of `compose` or the `App` constructor: everything on the calling thread, in init order |
-| `keel::App<Cs...>` | the composed application (`Cs` may include bundles); not copyable or movable |
-| `keel::Bundle<Cs...>` | a named group of components |
-| `keel::Boot<Cs...>` | listed in `App<...>`: components constructed before any choice; each is read by some `choose()` |
-| `keel::Choice<Options...>` | base class of a decision, listed in `App<...>`: defines `static Pick choose(const T&...)` (each `T` a boot component) returning `pick<Option>()`; only the option picked is built |
-| `keel::None` | the empty option of a choice |
-| `keel::requireValid<Cs...>` | `true`, or the compile error `compose<Cs...>` would give |
-| `keel::isValid<Cs...>` | `true` or `false`, never a compile error |
-| `keel::run<AppType>(fn, args...)` | constructs `AppType(args...)`, calls `run(fn)`, destroys it, returns the result by value |
+| `keel::composition<Entries...>` | the parts of an application: components, bundles, `boot<...>`, choices, `external<T>` (top level, or in a bundle listed there) |
+| `static constexpr auto result()` | on a composition: the graph as a `keel::graph<N, E>`, computed at compile time |
+| `keel::bundle<Cs...>` | a named group of components (and choices, and at the top level externals), expanded in place |
+| `keel::boot<Cs...>` | components constructed before any choice is made; each is read by some `choose()` |
+| `keel::external<T>` | an object owned by the caller, passed to the app's constructor by reference |
+| `keel::choice<Options...>` | base class of a decision; see below |
+| `keel::none` | the empty option of a choice |
+| `keel::is_valid<Composition, Lifecycle = stages<start_stop>>` | `constexpr bool`: whether the app would pass the compile-time checks; never a compile error |
+| `keel::require_valid<Composition, Lifecycle = stages<start_stop>>` | `true`, or the compile error the app would give |
 
-Details: [Composing an application](composition.md).
+#### `keel::choice<Options...>`
 
-### On an `App`
+```cpp
+template <class... Options>
+struct choice {
+    class selection {  // which option choose() picked
+    public:
+        constexpr std::size_t index() const noexcept;
+    };
+    template <class Option>
+    static constexpr selection select() noexcept;  // Option exactly as listed
+};
+
+struct StorageChoice : keel::choice<DiskStorage, keel::bundle<DbStorage, Database>, keel::none> {
+    static selection choose(const Config& config);  // each parameter a boot component or an external
+};
+```
+
+Each option is a component, a `keel::bundle<...>` or `keel::none`. Only the option picked is
+built. Details: [Decisions at runtime](runtime-decisions.md).
+
+### Execution policies
 
 | | |
 |---|---|
-| constructor `(args...)` | constructs every component in init order; with choices: `keel::Boot<...>`, the choices, then the rest. On a throw, destroys those constructed, in reverse |
-| destructor | stops if started, then destroys every component in reverse order |
-| `void start()` | `start()` in init order; once |
-| `void stop() noexcept` | `stop()` in reverse order, if started |
-| `decltype(auto) run(fn)` | start, `fn`, stop; returns `fn`'s result. `fn`: no arguments, the App, or `&C::f` |
-| `T& getComponent<T>()` | a component, or the one provider of an interface (throws for an option not picked) |
-| `static constexpr std::array<std::string_view, N> initOrder()` | component names in init order (every option's included) |
-| `std::span<const keel::Timing> timings() const` | one entry per lifecycle step that ran (constructor, `start()`, `stop()`, destructor) |
-| `std::string toDot() const` | the dependency graph in Graphviz DOT format |
+| `keel::sequential` | everything on the calling thread (default) |
+| `keel::own_thread<Cs...>` | each listed component's constructor, stages and destructor on a thread of its own, kept until it is destroyed; the others on the calling thread |
+| `keel::parallel` | constructors and `up` of independent components at the same time; `down` and destructors in reverse order on the calling thread |
+| `keel::disable_async_for_debugging` | a constant of type `keel::disable_async`: first argument of the app's constructor (or after `fn` in `keel::run`): everything on the calling thread, in construction order |
 
-Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-testing.md).
+Details: [Execution policies](execution-policies.md).
 
-### Other
+### `keel::app<Composition, Lifecycle, Policy>`
+
+```cpp
+template <class Composition, class Lifecycle = stages<start_stop>, class Policy = sequential>
+class app {
+public:
+    template <class... Xs> explicit app(Xs&... externals);
+    template <class... Xs> explicit app(disable_async, Xs&... externals);
+    app(const app&) = delete;  // not copyable or movable
+    ~app();
+
+    template <class Fn> decltype(auto) run(Fn&& fn);
+    template <class T> T& get();
+    template <class T> T* find();
+
+    static constexpr std::array<std::string_view, N> init_order() noexcept;
+    std::span<const timing> timings() const noexcept;
+    std::string to_dot() const;
+};
+```
 
 | | |
 |---|---|
-| `keel::Error` | composition and usage errors at runtime (derives from `std::logic_error`); see [Errors](errors.md) |
-| `keel::Timing` | `{std::string_view component; keel::Phase phase; std::chrono::nanoseconds duration; bool failed;}` |
-| `keel::Phase`, `keel::toString(Phase)` | `init` (the constructor), `start`, `stop`, `deinit` (the destructor) |
-| `keel::typeName<T>()` | the name keel uses for `T`, as in `initOrder()` and `Timing::component` |
+| constructor | takes exactly the composition's externals, in order, by non-const reference (else `ExternalsMismatch`). Constructs every component in dependency order; with choices: `boot<...>`, then each `choose()`, then the rest. On a throw, destroys those constructed, in reverse, and rethrows |
+| destructor | brings down every stage that is up, in reverse, then destroys every component in reverse order |
+| `run(fn)` | every stage up in order, `fn`, every stage down in reverse; returns `fn`'s result. `fn` is `fn()`, `fn(app&)`, or `&C::f` on a component or interface `C`. Once per app (`keel::error` otherwise). On a throw anywhere, whatever is up comes down and the exception propagates |
+| `get<T>()` | a component, an external, or the one provider of an interface; `keel::error` if its option wasn't picked |
+| `find<T>()` | the same, or `nullptr` if it isn't built |
+| `init_order()` | names in construction order, externals and every option included |
+| `timings()` | one `keel::timing` per step that ran, in the order they finished |
+| `to_dot()` | the dependency graph in Graphviz DOT format |
+
+| | |
+|---|---|
+| `keel::run<AppType>(fn, externals...)` | constructs `AppType(externals...)`, calls `run(fn)`, destroys it, returns the result by value |
+| `keel::testing::up<S>(app)` | brings stage `S` up; `S` must be the app's next stage (`keel::error` otherwise). Strong guarantee: if it throws, the components that finished `S` are brought down for it first |
+| `keel::testing::down<S>(app)` | brings stage `S` down; `S` must be the last stage up (`keel::error` otherwise) |
+
+Details: [Composing an application](composition.md), [Lifecycle](lifecycle.md),
+[Inspecting and testing](inspection-and-testing.md).
+
+### Introspection
+
+```cpp
+enum class step { construct, up, down, destroy };
+constexpr std::string_view to_string(step s) noexcept;  // "construct", "up", "down", "destroy"
+
+struct timing {
+    std::string_view component;           // as in app::init_order()
+    keel::step step;
+    std::string_view stage;               // the stage's name for up and down, else empty
+    std::chrono::nanoseconds duration;    // std::chrono::steady_clock
+    bool failed;                          // the call threw
+};
+
+enum class edge_kind { required, optional, after, all, optional_all, after_all };
+struct node {
+    std::string_view name;
+    bool boot;                    // in keel::boot<...>
+    bool external;                // a keel::external<T>
+    std::string_view option_of;   // the choice it is an option of, else empty
+};
+struct edge {
+    std::size_t from;             // nodes[from] uses (or comes after) nodes[to]
+    std::size_t to;
+    edge_kind kind;
+};
+template <std::size_t N, std::size_t E>
+struct graph {
+    std::array<node, N> nodes;    // in construction order
+    std::array<edge, E> edges;
+};
+
+template <class T>
+constexpr std::string_view type_name() noexcept;  // as in init_order() and timing::component
+```
+
+### Errors
+
+| | |
+|---|---|
+| `keel::error` | usage errors at runtime; derives from `std::logic_error`; see [Errors](errors.md#at-runtime-keelerror) |
+
+### Utility: `keel::named<T, "name">`
+
+```cpp
+template <std::size_t N>
+struct fixed_string;  // a string usable as a template argument
+
+template <class T, fixed_string Name>
+class named : public T {
+public:
+    static constexpr std::string_view instance = Name.view();
+    explicit named(typename T::dependencies d);  // calls T(d, instance)
+};
+```
+
+A distinct component type per instance of `T`, for several instances of one class. `T`
+declares `dependencies` and has a constructor `T(dependencies d, std::string_view
+instance)`. Built on the public declarations only. Details:
+[Patterns](patterns.md#several-instances-of-the-same-class).
 
 ## Guarantees at a glance
 
 - A component type exists **once** per application.
-- A component can reach only what it **declared**, from its constructor to its destructor.
+- A component gets only what it **declared**, through its constructor; what it gets is
+  valid until it is destroyed.
 - What a component **requires** is always there: a missing provider, or one that exists
   only when some option is picked, doesn't compile. A choice picks exactly one option.
-- **Construction and start** follow dependency order; **stop and destruction** follow the
-  reverse.
-- `start()` runs only after **every** component is constructed; destruction only after
-  every component has stopped.
-- A failed constructor or `start()` rolls back what was done, in reverse, and rethrows the
-  exception unchanged. `stop()` and destructors can't throw.
-- `getAll<I>()` lists the providers built, in init order; it is never empty for `All<I>`.
-- Everything runs on the calling thread unless a component derives from `AsyncInit` or
-  `AsyncStart`. Then components with no dependency path between them may run at the same
-  time, and `stop()` and destruction still run on the calling thread.
-- No RTTI. A type's identity is the address of a per-type variable; lookups go through a
-  hash map. A lookup that succeeds doesn't allocate (`getAll<I>()` allocates only the vector
-  it returns); error messages are built only when it throws. Still, components resolve their
-  dependencies once, in the constructor, so there is no lookup on the hot path.
+- **Construction** follows dependency order; **destruction** the reverse.
+- **Stages** come up in the app's order, after every component is constructed, and go down
+  in reverse, before any is destroyed. Within a stage, a component comes up after its
+  dependencies (transitively) and goes down before them.
+- A failed constructor rolls back what was constructed, in reverse, and rethrows the
+  exception unchanged. A failed `up` brings that stage down for the components that
+  finished it (strong guarantee per stage), then the earlier stages, and rethrows
+  unchanged. Stage `down`s and destructors can't throw.
+- `run` runs once per app.
+- `d.all<I>()` lists the providers built, in construction order; it is never empty for
+  `all<I>`.
+- Every execution policy keeps the order. `sequential` runs everything on the calling
+  thread; `own_thread<C>` keeps C's whole life on one thread; `parallel` runs constructors
+  and `up`s concurrently and `down`s and destructors on the calling thread. The thread
+  safety of the components' own code is the user's.
+- No RTTI. After construction there are no lookups: components keep what their
+  constructor received.
 
 ## Requirements and platform notes
 
-- **C++20.** Exceptions are required (keel reports runtime errors by throwing); RTTI is not.
+- **C++20, with exceptions.** keel reports runtime errors and rolls back by throwing;
+  `-fno-exceptions` is not supported. RTTI is not needed.
 - **Compilers.** Developed with Apple clang 17 (macOS). CI builds with GCC 11 and 14,
   Clang 15 and 21 (Linux), Apple clang and MSVC; see the README's Requirements.
 - **Threads.** The CMake target `keel::keel` links `Threads::Threads`. Copying the header
   without CMake, compile and link with `-pthread` on Linux.
-- **MSVC and large compositions.** The init order is computed at compile time. MSVC's
-  default constexpr step limit is about ten times lower than Clang's, so compositions of
-  around a hundred components or more will likely need `/constexpr:steps1000000` there.
-- **Names differ by compiler.** `keel::typeName<T>()`, `initOrder()`, `Timing::component`,
-  `toDot()` and error messages use the type name as the compiler spells it: anonymous
-  namespaces, template arguments and spacing vary between Clang, GCC and MSVC.
+- **MSVC and large compositions.** The construction order is computed at compile time.
+  MSVC's default constexpr step limit is about ten times lower than Clang's, so compositions
+  of around a hundred components or more will likely need `/constexpr:steps1000000` there.
+- **Names differ by compiler.** `keel::type_name<T>()`, `init_order()`,
+  `timing::component`, `node::name`, `to_dot()` and error messages use the type name as the
+  compiler spells it: anonymous namespaces, template arguments and spacing vary between
+  Clang, GCC and MSVC.
 - **MSVC compile errors.** Most of keel's errors show the real types on MSVC too
   (`MissingDependency<Server, Logger>`). A few, around bundles and `run(&C::f)` targets,
-  may still show a type as an internal name, so
-  keel's own compile-fail tests accept the diagnostic's name alone there.
+  may still show a type as an internal name, so keel's own compile-fail tests accept the
+  diagnostic's name alone there.
 - **CMake.** Use `add_subdirectory` or `FetchContent`, or install keel and use
   `find_package(keel CONFIG)`; either way, link `keel::keel`. The installed package accepts
   the same minor version only (before 1.0, a new minor version may change the API).
@@ -144,27 +296,21 @@ Details: [Lifecycle](lifecycle.md), [Inspecting and testing](inspection-and-test
 ## Limitations
 
 - **The set of components is fixed at compile time.** Configuration can pick among options
-  (`keel::Choice<...>`), and `main()` can choose between compositions. Components known only at runtime, such as plugins loaded
-  from a configuration file, are not supported.
-- **Constructor arguments go to every component that accepts them.** A near miss (an
-  ambiguous constructor, one that takes only some of the arguments, a move-only argument)
-  silently falls back to the default constructor. Give components distinctive parameter
-  types, such as a settings struct.
-- **One start per App.** After `stop()` there is no `start()` again; create a new App.
-- **Complete types for the checks.** `isValid`, `requireValid` and `compose` need every
+  (`keel::choice<...>`), and `main()` can choose between compositions. Components known only
+  at runtime, such as plugins loaded from a configuration file, are not supported.
+- **One instance per type.** Several instances of one class need a type each
+  (`keel::named<T, "name">`, or a template with a tag).
+- **One boot stage, no nested choices, no re-choosing while running.** A choice is made
+  once, in the app's constructor.
+- **One run per app.** After `run` returns there is no second run; create a new app.
+- **Classes declared from outside get a looser check.** Their plain constructor parameters
+  are checked with `std::is_constructible`, which accepts a by-value parameter (a silent
+  copy). Extra defaulted constructor parameters are accepted for any class.
+- **Complete types for the checks.** `is_valid`, `require_valid` and the app need every
   component defined where they first see it. A guard on a forward-declared component makes
   it "not a component" for the rest of the translation unit.
 - **One error per use site.** A mistake is reported once per place that runs into it (two
   components depending on an ambiguous interface: two errors).
-- **Async threads** are one per async component and phase, created when the phase begins.
-  Names, stack sizes and affinity are not configurable.
-- **Shared libraries.** A type's identity is the address of a per-type variable. Keep keel's
-  symbols visible (default visibility) when an App spans shared libraries, or a type may
-  get two identities.
-- **Interfaces nothing refers to are invisible.** keel can't list a class's base classes,
-  so it checks a `keel::Provides<I>` only for an `I` that some entry, `getComponent<I>()` or
-  `run(&I::f)` refers to. Otherwise it isn't checked (`NotDerivedFromInterface`,
-  `InaccessibleBase`) and `toDot()`
-  doesn't show it.
-- `getAll<I>()` returns a new vector per call (call it in the constructor), and the composition
-  root has no `getAll`.
+- **Threads** are created per `own_thread` component, and per phase for `parallel`'s
+  helpers. Names, stack sizes and affinity are not configurable. `parallel` and
+  `own_thread` can't be combined in one app.

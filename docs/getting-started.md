@@ -22,13 +22,14 @@ c++ -std=c++20 -I path/to/keel main.cpp -o app            # macOS
 g++ -std=c++20 -I path/to/keel main.cpp -o app -pthread   # Linux: -pthread is needed
 ```
 
-keel runs components on threads of their own when they ask for it
-([async startup](async.md)), so on Linux it needs `-pthread`.
+keel can run components on threads ([execution policies](execution-policies.md)), so on
+Linux it needs `-pthread`.
 
 ## A complete program
 
 Three components: `Config` reads the command line, `Logger` uses `Config`, and `Greeter`
-uses both.
+uses both. The command line itself belongs to `main()`: it is an *external*, an object
+the caller owns and keel only hands to the components that use it.
 
 ```cpp
 #include "keel.hpp"
@@ -37,44 +38,62 @@ uses both.
 #include <exception>
 #include <string>
 
-// A component with no dependencies. It receives argc/argv in its constructor.
-class Config : public keel::Component<> {
+// The command line, owned by main(): an external, not constructed by keel.
+struct CliArgs {
+    int argc;
+    char** argv;
+};
+
+// A component reading the command line.
+class Config {
 public:
-    Config(int argc, char** argv) : name_(argc > 1 ? argv[1] : "world") {}
+    using dependencies = keel::uses<CliArgs>;
+
+    explicit Config(dependencies d) {
+        const CliArgs& args = d.get<CliArgs>();
+        name_ = args.argc > 1 ? args.argv[1] : "world";
+    }
     const std::string& name() const { return name_; }
 
 private:
     std::string name_;
 };
 
-// Logger uses Config: listed in its base class.
-class Logger : public keel::Component<Config> {
+// Logger uses Config.
+class Logger {
 public:
-    Logger() { info("logger ready"); }
+    using dependencies = keel::uses<Config>;
+
+    explicit Logger(dependencies) { info("logger ready"); }
     ~Logger() { info("logger closing"); }
     void info(const std::string& message) const { std::printf("[info] %s\n", message.c_str()); }
 };
 
 // Greeter uses Config and Logger.
-class Greeter : public keel::Component<Config, Logger> {
+class Greeter {
 public:
+    using dependencies = keel::uses<Config, Logger>;
+
+    // Config and Logger are constructed before Greeter. Keep the references.
+    explicit Greeter(dependencies d) : config_(d.get<Config>()), logger_(d.get<Logger>()) {}
+
     int greet() {
         logger_.info("hello, " + config_.name());
         return 0;
     }
 
 private:
-    // Dependencies are constructed before Greeter. Fetch them once and keep them.
-    const Config& config_ = getComponent<Config>();
-    const Logger& logger_ = getComponent<Logger>();
+    const Config& config_;
+    const Logger& logger_;
 };
 
 // The composition: every component of the application, in any order.
-using HelloApp = keel::App<Greeter, Logger, Config>;
+using HelloApp = keel::app<keel::composition<keel::external<CliArgs>, Greeter, Logger, Config>>;
 
 int main(int argc, char** argv) try {
-    // Construct, start, call Greeter::greet, stop, destroy.
-    return keel::run<HelloApp>(&Greeter::greet, argc, argv);
+    CliArgs args{argc, argv};
+    // Construct everything, call Greeter::greet, destroy everything.
+    return keel::run<HelloApp>(&Greeter::greet, args);
 } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;
@@ -90,18 +109,19 @@ $ c++ -std=c++20 -I path/to/keel hello.cpp -o hello && ./hello Ada
 
 Things to notice:
 
-- **The order in the list doesn't matter.** `Greeter` comes first in `App<Greeter, Logger,
-  Config>`, but keel constructs `Config`, then `Logger`, then `Greeter`, and destroys
-  them in reverse.
-- **Undeclared dependencies don't compile.** If `Greeter` called `getComponent<Database>()`
+- **No base class.** A component is a plain class. It says what it uses in a nested alias,
+  `using dependencies = keel::uses<...>`, and its constructor takes that type as its one
+  parameter.
+- **The order in the list doesn't matter.** `Greeter` comes first in the composition, but
+  keel constructs `Config`, then `Logger`, then `Greeter`, and destroys them in reverse.
+- **Undeclared dependencies don't compile.** If `Greeter` called `d.get<Database>()`
   without listing `Database`, that line would be a compile error.
-- **Missing components don't compile.** Remove `Logger` from the list and the error is
-  `MissingDependency<Greeter, Logger>`.
-- **The constructor initializes, the destructor releases.** A component's dependencies
-  are usable in both: `Logger` still exists when `Greeter` is destroyed.
-- **Destructors are `noexcept`**, and so is `stop()`. Shutdown has nobody to report a
-  failure to; a `stop()` override without `noexcept`, or a destructor declared
-  `noexcept(false)`, doesn't compile.
+- **Missing components don't compile.** Remove `Logger` from the composition and the error
+  is `MissingDependency<Greeter, Logger>`.
+- **The constructor initializes, the destructor releases.** A component's dependencies are
+  usable in both: `Logger` still exists when `Greeter` is destroyed.
+- **Destructors must not throw.** A component whose destructor is `noexcept(false)` doesn't
+  compile.
 
 ## Components
 
@@ -110,28 +130,37 @@ A **component** is an object that:
 - **lives as long as the application**: created once at startup, destroyed at shutdown;
 - **owns some state or resource**: a file, a socket, threads, a device handle, parsed
   configuration;
-- **has a [lifecycle](lifecycle.md)**: constructor, `start()`, `stop()`, destructor;
 - **exists once per application.** There is one `Logger`, not many. (For several
   instances of one class, see [Patterns](patterns.md#several-instances-of-the-same-class).)
 
-Good components: command-line arguments, configuration, logger, database pool, cache, HTTP
-server, worker pool, device manager, metrics exporter.
+Good components: configuration, logger, database pool, cache, HTTP server, worker pool,
+device manager, metrics exporter.
 
 Not components: value types, algorithms, per-request objects, small helpers. Those live
 *inside* components.
 
-A class becomes a component by deriving from `keel::Component<...>`, which lists its
-dependencies:
+A class needs nothing from keel to be a component. It can declare four things, each a
+nested alias of its own kind:
+
+| Alias | Says | Details |
+|---|---|---|
+| `using dependencies = keel::uses<...>;` | what it uses; its constructor takes this as its parameter | [Dependencies](dependencies.md) |
+| `using ordering = keel::after<...>;` | what it comes after, without using it | [Dependencies](dependencies.md#ordering-only-keelafter) |
+| `using provides = keel::implements<...>;` | the interfaces it can be found by | [Interfaces](dependencies.md#interfaces-keelimplements) |
+| `using lifecycle = keel::stages<...>;` | the stages it takes part in (`start()`/`stop()`, say) | [Lifecycle](lifecycle.md) |
+
+All four are optional. A class with none of them is default-constructed and destroyed,
+nothing else:
 
 ```cpp
-class Clock : public keel::Component<> { /* ... */ };                    // uses nothing
-class Logger : public keel::Component<Config> { /* ... */ };             // uses Config
-class Exporter : public keel::Component<Aggregator, Logger> { /* ... */ };
+class Clock { /* ... */ };                                         // uses nothing
+class Logger { public: using dependencies = keel::uses<Config>; /* ... */ };
+class Exporter { public: using dependencies = keel::uses<Aggregator, Logger>; /* ... */ };
 ```
 
-The listed types may be **forward-declared** in the header. Their definitions are needed
-where you call `getComponent<T>()` (typically the `.cpp`) and where the application is
-composed:
+The types in `keel::uses<...>` may be **forward-declared** in the header. Their definitions
+are needed where the constructor reads them (typically the `.cpp`) and where the
+application is composed:
 
 ```cpp
 // exporter.hpp
@@ -140,57 +169,67 @@ composed:
 class Aggregator;
 class Logger;
 
-class Exporter : public keel::Component<Aggregator, Logger> {
+class Exporter {
 public:
-    Exporter();  // defined in exporter.cpp, which includes aggregator.hpp and logger.hpp
+    using dependencies = keel::uses<Aggregator, Logger>;
+    explicit Exporter(dependencies d);  // defined in exporter.cpp
+
+private:
+    Aggregator& aggregator_;
+    Logger& logger_;
 };
+
+// exporter.cpp, which includes aggregator.hpp and logger.hpp
+Exporter::Exporter(dependencies d) : aggregator_(d.get<Aggregator>()), logger_(d.get<Logger>()) {}
 ```
 
 ## Getting a dependency
 
-Inside a component, `getComponent<T>()` returns a `T&`. It compiles **only if `T` is in the
-component's list**:
+The constructor's parameter holds the dependencies. `d.get<T>()` returns a `T&`, and
+compiles **only if `T` is in the class's `keel::uses<...>`**:
 
 ```cpp
-class Exporter : public keel::Component<Aggregator, Logger> {
-    Aggregator& aggregator_ = getComponent<Aggregator>();  // OK
-    Logger& logger_ = getComponent<Logger>();              // OK
-    Database& database_ = getComponent<Database>();        // compile error: Database isn't listed
-};
+explicit Exporter(dependencies d)
+    : aggregator_(d.get<Aggregator>()),  // OK
+      logger_(d.get<Logger>()),          // OK
+      database_(d.get<Database>()) {}    // compile error: Database isn't listed
 ```
 
 ```
-error: static assertion failed due to requirement 'detail::contains<Database, keel::detail::TypeList<Aggregator, Logger>>':
-keel: getComponent<T>() requires T to be listed in this component's keel::Component<...>
+error: static assertion failed due to requirement 'detail::alwaysFalse<Database>':
+keel: get<T>() requires T in this class's keel::uses<...>
 ```
 
 Rules:
 
-- **Dependencies are usable from the constructor to the destructor**, member initializers
-  included. keel constructs each component after its dependencies, and destroys it before
-  them.
-- **Fetch once, keep the reference.** A lookup is a hash-map access plus lifecycle checks
-  (it doesn't allocate), so it isn't meant for a hot path. Resolve dependencies in the
-  constructor or a member initializer and store them.
-- `getComponent` is `protected`. Code outside the component can't use it to reach into
-  other components.
+- **Read the dependencies in the constructor and keep what you need**, as references or
+  pointers. keel constructs each component after its dependencies and destroys it before
+  them, so the references stay valid for the component's whole life, destructor included.
+- **The parameter is the only way in.** No component can look up another one it didn't
+  declare, and nothing reaches a component through a global or the app.
+- **Tests construct a component directly.** `keel::uses<...>` is constructible from one
+  value per entry, in order, so `Exporter e({aggregator, logger});` builds it with fakes,
+  without keel ([Testing](inspection-and-testing.md#testing-a-component-on-its-own)).
 
-Dependencies can also be optional, ordering-only, on an interface, or on a list of
-providers: see [Dependencies and interfaces](dependencies.md).
+Dependencies can also be optional, on an interface, or on every provider of an interface:
+see [Dependencies and interfaces](dependencies.md).
 
 ## The composition root
 
 The **composition root** is the one place that lists the application's components,
-usually `main()`:
+usually next to `main()`:
 
 ```cpp
-auto app = keel::compose<HttpServer, Router, Database, Cache, Logger, Config>(argc, argv);
+using ServerParts = keel::composition<keel::external<CliArgs>, HttpServer, Router, Database, Cache, Logger, Config>;
+using Server = keel::app<ServerParts>;
 ```
 
+`keel::composition<...>` lists the parts; `keel::app<...>` is the application built from
+them, with its [lifecycle](lifecycle.md) and [execution policy](execution-policies.md).
 keel checks the composition **at compile time**: one error per mistake, at each place that
 needs it, naming the types. In the requirement text, `<X, Y>` names the types
 (`MissingDependency<Router, Database>`: Router needs Database), and the last note is the
-line of your code that composed the App.
+line of your code that used the app type.
 
 | Check | What fails | Error |
 |---|---|---|
@@ -198,33 +237,36 @@ line of your code that composed the App.
 | No cycles | `A` uses `B`, `B` uses `A` | `DependencyCycle<TypeList<A, B>>` |
 | Each component once | `Logger` listed twice | `DuplicateComponent<Logger>` |
 | A dependency on one interface has one provider | two components provide `Cache`, and someone needs one `Cache` | `AmbiguousDependency<...>` |
-| `All<I>` has a provider | a component lists `All<Sensor>`, no sensor is composed | `MissingProvider<Fusion, Sensor>` |
+| `keel::all<I>` has a provider | a component uses `keel::all<Sensor>`, no sensor is composed | `MissingProvider<Fusion, Sensor>` |
+| The constructor matches the declaration | `dependencies` declared, but the constructor takes something else | `ConstructorMismatch<C, keel::uses<...>>` |
+| keel can read the declarations | `using dependencies` left private in a `class` | `PrivateDeclaration<C>` |
 
-[Errors](errors.md) has every check, with an example and the fix for each.
+[Errors](errors.md) has every check, with the fix for each.
 
-Then keel computes the **init order**, the order of construction, from the dependency graph. The order of the list only
-breaks ties between components that don't depend on each other. More in
+Then keel computes the **construction order** from the dependency graph. The order of the
+list only breaks ties between components that don't depend on each other. More in
 [Composing an application](composition.md).
 
 ## Mistakes the compiler can't catch
 
-A few mistakes compile and do nothing, because a hook with the wrong signature is just
-another member function:
-
-- `void start(int)`, or an `init()` left over from keel 0.2, is never called. With `override` it is a compile
-  error instead. **Write `override` on every hook**, and let the compiler
-  remind you: `-Wsuggest-override` (Clang and GCC) warns about a hook written without it,
-  and Clang's `-Winconsistent-missing-override` about a class that uses it on some hooks
-  only.
-- A constructor that takes only some of `compose()`'s arguments is skipped, and the
-  component is default-constructed ([Constructor arguments](composition.md#constructor-arguments)).
+- **A class with no keel declarations isn't checked for stages.** keel calls `start()` and
+  `stop()` only on components whose `lifecycle` lists `keel::start_stop`. A class that
+  declares `dependencies`, `ordering` or `provides` and has `start()` and `stop()` but no
+  `lifecycle` is a compile error (`UndeclaredLifecycle`). A class with no declarations at
+  all is treated as a plain class, and its `start()` is never called.
+- **Classes declared from outside get a looser check.** A class whose dependencies are
+  declared by specializing `keel::dependencies<C>` takes them as plain constructor
+  parameters, and C++20 can't tell `C(Logger&)` from `C(Logger)`: a by-value parameter
+  compiles and silently copies
+  ([Classes you can't change](dependencies.md#classes-you-cant-change)).
+- **A constructor with extra defaulted parameters** (`C(dependencies d, int retries = 3)`)
+  matches too; keel never passes them.
 
 ## Where next
 
 - [A whole application](walkthrough.md): one program that uses the main features.
-
 - [Dependencies and interfaces](dependencies.md): every kind of dependency.
 - [Lifecycle](lifecycle.md): what runs when, and what happens when startup fails.
-- [Decisions at runtime](runtime-decisions.md): switching components by configuration.
+- [Decisions at runtime](runtime-decisions.md): choosing components by configuration.
 - [Patterns](patterns.md): recipes for common situations.
 - The [examples](../examples/) are small programs that build and run.

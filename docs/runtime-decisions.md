@@ -7,9 +7,10 @@ Three tools, from the simplest:
 
 - [a component that creates the configured implementation](#first-choice-a-component-that-creates-the-configured-one)
   in its constructor, when the implementations need the same dependencies;
-- [a different composition](composition.md#several-compositions-in-one-program), when
-  the answer is known before `main()` composes (a build, a product, a flag `main()` reads);
-- [`keel::Boot<...>` and `keel::Choice<...>`](#keelboot-and-keelchoice-decide-before-building),
+- [a different composition](composition.md#several-compositions-in-one-program), when the
+  answer is known before `main()` constructs the app (a build, a product, a flag `main()`
+  reads);
+- [`keel::boot<...>` and `keel::choice<...>`](#keelboot-and-keelchoice-decide-before-building),
   when the implementations need different dependencies, some of which can't come up
   everywhere.
 
@@ -30,12 +31,15 @@ struct Cache {
 class RedisCache : public Cache { /* ... */ };   // plain classes, not components
 class MemoryCache : public Cache { /* ... */ };
 
-class CacheComponent : public keel::Component<Config, Logger>, public keel::Provides<Cache>, public Cache {
+class CacheComponent : public Cache {
 public:
-    CacheComponent() {
-        const Config& config = getComponent<Config>();
+    using dependencies = keel::uses<Config, Logger>;
+    using provides = keel::implements<Cache>;
+
+    explicit CacheComponent(dependencies d) {
+        const Config& config = d.get<Config>();
         if (config.cache() == "redis") {
-            impl_ = std::make_unique<RedisCache>(config.redisUrl(), getComponent<Logger>());
+            impl_ = std::make_unique<RedisCache>(config.redisUrl(), d.get<Logger>());
         } else {
             impl_ = std::make_unique<MemoryCache>(config.cacheSize());
         }
@@ -46,7 +50,11 @@ private:
     std::unique_ptr<Cache> impl_;
 };
 
-class Repository : public keel::Component<Cache> { /* ... */ };  // gets the CacheComponent
+class Repository {  // gets the CacheComponent
+public:
+    using dependencies = keel::uses<Cache>;
+    explicit Repository(dependencies d);
+};
 ```
 
 It is ordinary C++, with nothing new to learn, and there is always exactly one `Cache`.
@@ -55,123 +63,133 @@ The trade-offs:
 - The component declares the **union of the dependencies** of every implementation
   (`Logger` above, even when the memory cache doesn't use it), so they are all built in
   every configuration.
-- The implementations **aren't components**: no lifecycle hooks of their own, no
-  `keel::AsyncInit`, no timings, no box in `toDot()`. The component forwards what they
-  need.
+- The implementations **aren't components**: no stages of their own, no own thread, no
+  timings, no box in `to_dot()`. The component forwards what they need.
 - Forwarding the interface is boilerplate, one line per member function.
 
-Use it whenever the union is cheap and can't fail. When one implementation needs
-something that can't come up everywhere (a connection, a device, a certificate), use a
-choice.
+Use it whenever the union is cheap and can't fail. When one implementation needs something
+that can't come up everywhere (a connection, a device, a certificate), use a choice.
 
-## `keel::Boot` and `keel::Choice`: decide before building
+## `keel::boot` and `keel::choice`: decide before building
 
 A choice lists its options and decides between them, once the components it reads are
-up. Only the option picked is built:
+constructed. Only the option picked is built:
 
 ```cpp
-using Redis = keel::Bundle<RedisCache, RedisConnection>;  // an option may bring its own dependencies
+using Redis = keel::bundle<RedisCache, RedisConnection>;  // an option may bring its own dependencies
 
-struct CacheChoice : keel::Choice<Redis, MemoryCache> {
-    static Pick choose(const Config& config) {
-        if (config.cache() == "redis") return pick<Redis>();
-        if (config.cache() == "memory") return pick<MemoryCache>();
+struct CacheChoice : keel::choice<Redis, MemoryCache> {
+    static selection choose(const Config& config) {
+        if (config.cache() == "redis") return select<Redis>();
+        if (config.cache() == "memory") return select<MemoryCache>();
         throw std::runtime_error("unknown cache '" + config.cache() + "'");
     }
 };
 
-class Repository : public keel::Component<Cache> { /* ... */ };  // doesn't know there was a choice
+class Repository {  // doesn't know there was a choice
+public:
+    using dependencies = keel::uses<Cache>;
+    explicit Repository(dependencies d);
+};
 
-using Service = keel::App<keel::Boot<CliArgs, Config>, Repository, CacheChoice, Logger>;
+using Service = keel::app<keel::composition<keel::external<CliArgs>, keel::boot<Config>, Repository, CacheChoice, Logger>>;
 ```
 
-`RedisCache` and `MemoryCache` are ordinary components with `keel::Provides<Cache>`, the
-same ones a build-time composition would list. The complete program is
+`RedisCache` and `MemoryCache` are ordinary components that provide `Cache`, the same ones
+a build-time composition would list. The complete program is
 [examples/runtime_choices.cpp](../examples/runtime_choices.cpp).
 
-### `keel::Boot<...>`
+### `keel::boot<...>`
 
-- Lists the components the choices read. keel constructs them first, before anything
-  else.
-- A boot component may only depend on boot components (`BootDependsOnMain`).
-- Everything in `keel::Boot<...>` must be read by some `choose()`, directly or through its
+- Lists the components the choices read. keel constructs them first, after the externals
+  and before anything else.
+- A boot component may only depend on boot components and externals (`BootDependsOnMain`).
+- Everything in `keel::boot<...>` must be read by some `choose()`, directly or through its
   dependencies (`BootNotNeeded`). It is for the decisions, not for whatever should come up
   early; without a choice, it is an error.
 - List it once (`BootListedTwice`). Bundles inside it are expanded.
 
-### `keel::Choice<Options...>`
+### `keel::choice<Options...>`
 
-- A class that derives from `keel::Choice<Options...>`, listed in `App<...>` like a
-  component. It is not a component: keel never constructs it.
-- Each option is a component, a `keel::Bundle<...>` of components, or `keel::None` (nothing).
-  Each option is listed once, and a choice or `keel::Boot<...>` can't be one
-  (`InvalidOption`).
-- It defines one `static Pick choose(const T&...)`: static, not a template, not
-  overloaded, returning `Pick` (`BadChoose`). Its parameters are what the decision reads;
-  each must be a boot component, or an interface exactly one boot component provides
-  (`ChooseReadsOutsideBoot`). A `choose()` with no parameters reads nothing.
-- `pick<Option>()` makes the `Pick`, for an option exactly as listed; another type
-  doesn't compile. A value that matches no option is the place to throw, with your own
-  message.
-- Several choices in one App are independent; each `choose()` is called once.
+- A class that derives from `keel::choice<Options...>`, listed in the composition like a
+  component (or inside a bundle). It is not a component: keel never constructs it.
+- Each option is a component, a `keel::bundle<...>` of components, or `keel::none`
+  (nothing). Each option is listed once, and a choice, a `keel::boot<...>` or a
+  `keel::external<T>` can't be one (`InvalidOption`).
+- It defines one `static selection choose(const T&...)`: static, not a template, not
+  overloaded, returning `selection` (`BadChoose`). Its parameters are what the decision
+  reads; each must be a boot component, an external, or an interface exactly one of them
+  provides (`ChooseReadsOutsideBoot`). A `choose()` with no parameters reads nothing.
+- `select<Option>()` makes the `selection`, for an option exactly as listed (the bundle, not
+  one of its members); another type is a `static_assert`. A value that matches no option is
+  the place to throw, with your own message.
+- Several choices in one app are independent; each `choose()` is called once, in the app's
+  constructor.
 
 ### What exists
 
-**In the main list or `keel::Boot<...>`, a component is always there. Inside an option, it
-is there exactly when that option is picked.** A component in several options (of the
-same choice or of different ones) is built once if any of them is picked. A component may
-not be both in an option and listed elsewhere (`ListedAndOption`).
+**In the main list or `keel::boot<...>`, a component is always there. Inside an option, it
+is there exactly when that option is picked.** A component in several options (of the same
+choice or of different ones) is built once if any of them is picked. A component may not be
+both in an option and listed elsewhere (`ListedAndOption`).
 
 The compiler checks every dependency against that rule, for every run in which the
-component that declares it exists:
+component that declares it exists. **A required dependency must be always there, in the
+same option, or provided by every option of one choice:**
 
 | A component declares | on something that is | Result |
 |---|---|---|
 | `T` (required) | always there, or in the same option as the component | fine |
 | `T` (required) | provided by every option of one choice (`Cache` above) | fine: the one picked |
 | `T` (required) | only in some options | compile error: `NotInEveryRun<C, T, Choice>` |
-| `Optional<T>` | only in some options | `findComponent<T>()` returns `nullptr` when not picked |
-| `All<I>` | providers only in some options | `NotInEveryRun`; `Optional<All<I>>` may be empty |
-| `Optional<All<I>>`, `After<T>`, `After<All<I>>` | anywhere | only what was built |
-| `T`, `Optional<T>` or `After<T>` | provided by two things that can exist together | `AmbiguousDependency` |
+| `optional<T>` | only in some options | `d.find<T>()` returns `nullptr` when not picked |
+| `all<I>` | providers only in some options | `NotInEveryRun`; `optional<all<I>>` may be empty |
+| `optional<all<I>>`, `after<T>`, `after<all<I>>` | anywhere | only what was built |
+| `T`, `optional<T>` or `after<T>` | provided by two things that can exist together | `AmbiguousDependency` |
 
 A component inside an option may require what the same option brings: `RedisCache`
 requires `RedisConnection`, and both are in `Redis`.
 
 ### What happens at runtime
 
-The App's constructor, in an App with choices:
+The app's constructor, in an app with choices:
 
-1. constructs `keel::Boot<...>`, in dependency order;
-2. calls each choice's `choose()` with the boot components;
+1. constructs `keel::boot<...>`, in dependency order;
+2. calls each choice's `choose()` with the boot components and externals it reads;
 3. constructs what is always there and the members of the options picked, in dependency
    order.
 
-`start()`, `stop()` and destruction cover both parts as one application. A failure anywhere
+The stages and destruction cover both parts as one application. A failure anywhere
 destroys what was constructed, boot included; a `choose()` that throws leaves nothing else
-constructed. The [lifecycle](lifecycle.md#failures-during-startup) is otherwise the usual
-one.
+constructed, and its exception leaves the app's constructor unchanged. The
+[lifecycle](lifecycle.md#failures-during-startup) is otherwise the usual one.
 
-At the root, `app.getComponent<T>()` throws `keel::Error` for a component in an option that
-wasn't picked.
-`run(&T::f)` on a `T` that exists only in some options doesn't compile
-(`RunTargetNotInEveryRun`): call it from a lambda that looks it up first.
+At the root, `app.get<T>()` throws `keel::error` for a component in an option that wasn't
+picked, and `app.find<T>()` returns `nullptr`. `run(&T::f)` on a `T` that exists only in
+some options doesn't compile (`RunTargetNotInEveryRun`): call it from a lambda that looks it
+up first.
 
-Introspection: `initOrder()` lists every component that may exist, boot first. `timings()`
-has only those built. `toDot()` marks boot components (`boot`), option members
-(`option of CacheChoice`), and the members not picked, in gray
-(`(not picked)`).
+Introspection: `init_order()` lists every component that may exist, externals and boot
+first. `timings()` has only those built. `to_dot()` marks boot components (`boot`), option
+members (`option of CacheChoice`), and the members not picked, in gray (`(not picked)`).
 
 ## Turning a feature off
 
 A feature that is off in some configurations is a choice with an empty option:
 
 ```cpp
-struct TelemetryChoice : keel::Choice<Telemetry, keel::None> {
-    static Pick choose(const Flags& flags) { return flags.telemetry ? pick<Telemetry>() : pick<keel::None>(); }
+struct TelemetryChoice : keel::choice<Telemetry, keel::none> {
+    static selection choose(const Flags& flags) { return flags.telemetry ? select<Telemetry>() : select<keel::none>(); }
 };
 
-class Service : public keel::Component<keel::Optional<Telemetry>> { /* findComponent may be nullptr */ };
+class Service {
+public:
+    using dependencies = keel::uses<keel::optional<Telemetry>>;
+    explicit Service(dependencies d) : telemetry_(d.find<Telemetry>()) {}  // nullptr when off
+
+private:
+    Telemetry* telemetry_;
+};
 ```
 
 That works when nothing requires `Telemetry`. When something requires an interface the
@@ -179,21 +197,27 @@ feature provides, and "do nothing" is a correct implementation of it (drop uploa
 metrics), make the do-nothing one an option too:
 
 ```cpp
-class NullUplink : public keel::Component<>, public keel::Provides<Uplink>, public Uplink {
+class NullUplink : public Uplink {
+public:
+    using provides = keel::implements<Uplink>;
     void send(const Sample&) override {}  // drop
 };
 
-struct UplinkChoice : keel::Choice<keel::Bundle<NetworkUplink, Network>, NullUplink> {
-    static Pick choose(const Config& config) {
-        return config.online() ? pick<keel::Bundle<NetworkUplink, Network>>() : pick<NullUplink>();
-    }
+using Online = keel::bundle<NetworkUplink, Network>;
+
+struct UplinkChoice : keel::choice<Online, NullUplink> {
+    static selection choose(const Config& config) { return config.online() ? select<Online>() : select<NullUplink>(); }
 };
 
-class Recorder : public keel::Component<Uplink> { /* ... */ };  // unchanged either way
+class Recorder {  // unchanged either way
+public:
+    using dependencies = keel::uses<Uplink>;
+    explicit Recorder(dependencies d);
+};
 ```
 
 That's the *null object* pattern. When doing nothing would be wrong (a `Storage` that
-pretends to save), dependents should declare `Optional<>` and decide what to do.
+pretends to save), dependents should declare `optional<>` and decide what to do.
 
 Keep in mind: **an option that isn't picked is still compiled in.** Its code is in the
 binary. To leave a feature out of the binary, use a different composition

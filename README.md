@@ -5,26 +5,27 @@
 **Structure for C++ applications: components with declared dependencies, a composition
 checked by the compiler, and startup and shutdown order computed for you.**
 
-keel is a single C++20 header (about 3,000 lines, standard library only). You split your
+keel is a single C++20 header (under 4,000 lines, standard library only). You split your
 application into *components* (the logger, the config, the database pool, the HTTP
-server, the device manager), and each component says in its class declaration which other
-components it uses. You list the components of your application in one place. keel then:
+server, the device manager), and each component says in its class which other components
+it uses. You list the components of your application in one place. keel then:
 
 - **refuses to compile** if a dependency is missing, ambiguous or cyclic: one error per
-  mistake, at each place that needs it, naming the types involved;
-- lets each component reach **only the dependencies it declared**;
-- **starts components in dependency order and stops them in reverse**, so nothing is used
-  before it exists or after it's gone, and rolls back cleanly when startup fails.
+  mistake, naming the types involved;
+- hands each component **only the dependencies it declared**, through its constructor;
+- **constructs components in dependency order and destroys them in reverse**, brings them
+  up in stages (such as `start()`) once everything exists, and rolls back cleanly when
+  startup fails.
 
 It replaces the *god class*: the `Application` object that owns every subsystem, wires them
 in one constructor, and whose member order silently decides what is destroyed first. Doing
 it by hand, with ordered members or `unique_ptr`s in `main()`, works until it doesn't: the
 order is written instead of derived, and nothing checks it.
 
-It's a structure for the program that owns `main()`: dependencies on the class line, one
-checked list of components, and a startup and shutdown order derived from them. It isn't a
-dependency-injection container; [Why keel](docs/design.md) explains the difference and
-compares it with existing C++ DI libraries.
+Components are plain classes: no base class, no macros, no registration. It's a structure
+for the program that owns `main()`. It isn't a dependency-injection container;
+[Why keel](docs/design.md) explains the difference and compares it with existing C++ DI
+libraries.
 
 ## A first example
 
@@ -34,29 +35,40 @@ compares it with existing C++ DI libraries.
 #include <cstdio>
 #include <string>
 
-// A component with no dependencies. It receives argc/argv in its constructor.
-class Config : public keel::Component<> {
+struct CliArgs {  // owned by main()
+    int argc;
+    char** argv;
+};
+
+class Config {
 public:
-    Config(int argc, char** argv) : name_(argc > 1 ? argv[1] : "world") {}
+    using dependencies = keel::uses<CliArgs>;
+    explicit Config(dependencies d)
+        : name_(d.get<CliArgs>().argc > 1 ? d.get<CliArgs>().argv[1] : "world") {}
     const std::string& name() const { return name_; }
 
 private:
     std::string name_;
 };
 
-// Greeter uses Config: the dependency is listed in its base class.
-class Greeter : public keel::Component<Config> {
+// Greeter uses Config: declared once, and the constructor receives it.
+class Greeter {
 public:
+    using dependencies = keel::uses<Config>;
+    explicit Greeter(dependencies d) : config_(d.get<Config>()) {}  // Config exists already
     void greet() const { std::printf("hello, %s\n", config_.name().c_str()); }
 
 private:
-    const Config& config_ = getComponent<Config>();  // Config is constructed before Greeter
+    const Config& config_;
 };
 
+// The composition root: every component, in any order. Checked at compile time.
+using Hello = keel::app<keel::composition<keel::external<CliArgs>, Greeter, Config>>;
+
 int main(int argc, char** argv) {
-    // The composition root: every component, in any order. Checked at compile time.
-    auto app = keel::compose<Greeter, Config>(argc, argv);
-    app.run(&Greeter::greet);  // start, greet(), stop; the components are destroyed with app
+    CliArgs args{argc, argv};
+    Hello app(args);           // constructs Config, then Greeter
+    app.run(&Greeter::greet);  // the components are destroyed with app
 }
 ```
 
@@ -65,50 +77,64 @@ $ c++ -std=c++20 -I path/to/keel hello.cpp -o hello && ./hello Ada
 hello, Ada
 ```
 
-Remove `Config` from `compose<...>` and the program doesn't compile:
+Remove `Config` from the composition and the program doesn't compile:
 
 ```
 error: static assertion failed due to requirement 'fixed<keel::detail::MissingDependency<Greeter, Config>>':
 keel: missing dependency: the Component in MissingDependency<Component, Dependency> needs Dependency, and
-no composed component is or provides it.
+no component of the composition is or provides it.
 ...
-hello.cpp:27:16: note: in instantiation of template class 'keel::App<Greeter>' requested here
+hello.cpp:38:11: note: in instantiation of template class 'keel::app<keel::composition<keel::external<CliArgs>, Greeter>>' requested here
 ```
 
 `MissingDependency<Greeter, Config>`: Greeter needs Config. The requirement names the
-types, and the last note is your line. Call `getComponent<Database>()` in `Greeter` without
-listing it, and that doesn't compile either. The [getting started guide](docs/getting-started.md)
-walks through a larger program, and [a whole application](docs/walkthrough.md) puts the
-features together.
+types, and the last note is your line. Call `d.get<Database>()` in `Greeter` without
+declaring it, and that doesn't compile either. A test constructs `Greeter` without keel:
+`Greeter g({fakeConfig});`. The [getting started guide](docs/getting-started.md) walks
+through a larger program, and [a whole application](docs/walkthrough.md) puts the features
+together.
 
 ## Features
 
-The `Component<...>` list says what a component needs; what it is (`Provides<I>`,
-`AsyncInit`, `AsyncStart`) goes in its other base classes.
+A component declares what it needs and what it is in nested aliases, each of its own kind:
+`dependencies` (`keel::uses<...>`), `ordering` (`keel::after<...>`), `provides`
+(`keel::implements<...>`) and `lifecycle` (`keel::stages<...>`). All are optional.
 
 **Every dependency is declared.** Required, optional, or ordering only; the accessor must
 match the declaration.
 
 ```cpp
-class HttpServer : public keel::Component<Router, Logger, keel::Optional<Metrics>, keel::After<Migrations>> {
-    Router& router_ = getComponent<Router>();       // Router&: always there
-    Metrics* metrics_ = findComponent<Metrics>();   // Metrics*: nullptr if not composed
+class HttpServer {
+public:
+    using dependencies = keel::uses<Router, Logger, keel::optional<Metrics>>;
+    using ordering = keel::after<Migrations>;  // order only: no access
+
+    explicit HttpServer(dependencies d)
+        : router_(d.get<Router>()),           // Router&: always there
+          metrics_(d.find<Metrics>()) {}      // Metrics*: nullptr if not composed
+
+private:
+    Router& router_;
+    Metrics* metrics_;
 };
 ```
 
-**The order is derived, and the lifecycle is staged.** Construction and `start()` in
-dependency order, `stop()` and destruction in reverse. A failed startup rolls back what was
-done and rethrows your exception. Shutdown can't throw.
+**The order is derived, and the lifecycle is staged.** Construction in dependency order,
+destruction in reverse. Between them, the stages a component opts into (`start()` and
+`stop()`, or your own) come up once everything is constructed and go down before anything
+is destroyed. A failed startup rolls back what was done and rethrows your exception.
+Shutdown can't throw.
 
 ```cpp
-class Database : public keel::Component<Config, Logger> {
+class Database {
 public:
-    Database();                       // connect; throw to abort startup
-    ~Database();                      // disconnect; the Logger is still there
+    using dependencies = keel::uses<Config, Logger>;
+    using lifecycle = keel::stages<keel::start_stop>;
 
-private:
-    void start() override;            // after every component is constructed
-    void stop() noexcept override;    // after everything that uses the Database has stopped
+    explicit Database(dependencies d);  // connect; throw to abort startup
+    ~Database();                        // disconnect; the Logger is still there
+    void start();                       // after every component is constructed
+    void stop() noexcept;               // after everything that uses the Database has stopped
 };
 ```
 
@@ -116,37 +142,39 @@ private:
 every provider of it. Two providers where one is needed is a compile error.
 
 ```cpp
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage { /* ... */ };
-class Service : public keel::Component<Storage> { /* ... */ };                      // the one Storage
-class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> { /* ... */ };  // every HealthCheck
+class DiskStorage : public Storage { public: using provides = keel::implements<Storage>; /* ... */ };
+class Service { public: using dependencies = keel::uses<Storage>; /* ... */ };                      // the one Storage
+class HealthEndpoint { public: using dependencies = keel::uses<keel::all<HealthCheck>>; /* ... */ };  // every HealthCheck
 ```
 
 And more:
 
 | Feature | In one line |
 |---|---|
-| [Decisions at runtime](docs/runtime-decisions.md) | configuration picks options before they are built: `keel::Boot<...>` comes up first, each `keel::Choice<...>` picks one option, and only that is built; requiring what may not be built doesn't compile |
-| [Bundles and guards](docs/composition.md) | name groups of components, compose variants, check every variant on every build (`keel::requireValid`) |
-| [Async startup](docs/async.md) | a slow constructor or `start()` runs on a thread of its own (base classes `keel::AsyncInit`, `keel::AsyncStart`), opt-in |
-| [Introspection](docs/inspection-and-testing.md) | the construction order at compile time, timings of every lifecycle step, the graph for Graphviz |
+| [Decisions at runtime](docs/runtime-decisions.md) | configuration picks options before they are built: `keel::boot<...>` comes up first, each `keel::choice<...>` picks one option, and only that is built; requiring what may not be built doesn't compile |
+| [Bundles and guards](docs/composition.md) | name groups of components, compose variants, check every variant on every build (`keel::require_valid`) |
+| [Stages](docs/lifecycle.md) | `keel::start_stop` or your own stages (homing, calibration), in the order the app lists them; one stage at a time in tests (`keel::testing`) |
+| [Execution policies](docs/execution-policies.md) | everything on one thread by default; a slow or thread-bound component on a thread of its own (`keel::own_thread<C>`), or independent components at the same time (`keel::parallel`) |
+| [Introspection](docs/inspection-and-testing.md) | the construction order and the graph as compile-time data, timings of every step, the graph for Graphviz |
 
-**Compile time.** keel's test with 150 components (up to five dependencies each) compiles
-in about 1 s on top of the standard headers (Apple clang 17, `-O0`, Apple M1).
+**Compile time.** A composition of 150 components (up to five dependencies each), with its
+app instantiated and run, compiles in about 2 s on top of the standard headers (Apple
+clang 17, `-O0`).
 
 ## Documentation
 
 | Document | What's in it |
 |---|---|
-| [Getting started](docs/getting-started.md) | installation, a complete program, components, `getComponent`, the composition root |
+| [Getting started](docs/getting-started.md) | installation, a complete program, components, `keel::uses`, the composition root |
 | [A whole application](docs/walkthrough.md) | one program that uses the main features, step by step |
-| [Dependencies and interfaces](docs/dependencies.md) | required, `Optional`, `After`, `Provides`, `All`, `Optional<All>`, `After<All>` |
-| [Lifecycle](docs/lifecycle.md) | constructor, `start`, `stop`, destructor, guarantees, failures and rollback, `run` |
-| [Composing an application](docs/composition.md) | `compose`, `App`, constructor arguments, `Bundle`, several compositions |
-| [Decisions at runtime](docs/runtime-decisions.md) | choosing an implementation (a factory, or `Boot` and `Choice`), turning a feature off |
-| [Async startup](docs/async.md) | `AsyncInit`, `AsyncStart`, scheduling, thread safety, `keel::disableAsyncForDebugging` |
-| [Inspecting and testing](docs/inspection-and-testing.md) | `requireValid`, `isValid`, construction order, timings, the DOT graph, testing with fakes |
-| [Errors](docs/errors.md) | every compile-time diagnostic with its fix, and every runtime `keel::Error` |
-| [Patterns](docs/patterns.md) | shutdown on a signal, several instances of a class, role interfaces, null objects, fakes, callbacks into a dependent |
+| [Dependencies and interfaces](docs/dependencies.md) | `T`, `optional`, `all`, `optional<all>`, `after`, `implements`, classes you can't change |
+| [Lifecycle](docs/lifecycle.md) | constructor, stages, destructor, guarantees, failures and rollback, `run` |
+| [Composing an application](docs/composition.md) | `composition`, `app`, `external`, `bundle`, several compositions |
+| [Decisions at runtime](docs/runtime-decisions.md) | choosing an implementation (a factory, or `boot` and `choice`), turning a feature off |
+| [Execution policies](docs/execution-policies.md) | `sequential`, `own_thread`, `parallel`, thread safety, `keel::disable_async_for_debugging` |
+| [Inspecting and testing](docs/inspection-and-testing.md) | `require_valid`, `is_valid`, `result()`, construction order, timings, the DOT graph, testing with fakes, `keel::testing` |
+| [Errors](docs/errors.md) | every compile-time diagnostic with its fix, and every runtime `keel::error` |
+| [Patterns](docs/patterns.md) | shutdown on a signal, several instances of a class, role interfaces, vendor classes, null objects, fakes, callbacks into a dependent |
 | [Reference](docs/reference.md) | API, guarantees, platform notes, limitations |
 | [Why keel](docs/design.md) | the problem, what keel is not, other C++ libraries, the core rules |
 
@@ -157,20 +185,22 @@ top; the CMake build compiles all of them and runs them as tests.
 
 | File | Shows |
 |---|---|
-| [`compose.cpp`](examples/compose.cpp) | components, `getComponent`, `Optional`, the composition root |
-| [`interfaces.cpp`](examples/interfaces.cpp) | `Provides`, `All`, `Optional<All>`, build variants, a test with fakes |
-| [`lifecycle.cpp`](examples/lifecycle.cpp) | constructor, `start`/`stop`, destructor, `After`, `run`, rollback of a failed start |
-| [`runtime_choices.cpp`](examples/runtime_choices.cpp) | a factory component, `Boot`, `Choice`, `None`, `keel::run` with a member function |
-| [`async.cpp`](examples/async.cpp) | `AsyncInit`, `AsyncStart`, `keel::disableAsyncForDebugging` |
-| [`introspection.cpp`](examples/introspection.cpp) | `initOrder()`, `timings()`, `toDot()` |
-| [`bundles.cpp`](examples/bundles.cpp) | `Bundle`, several compositions, `requireValid`, `isValid` |
-| [`telemetryd.cpp`](examples/telemetryd.cpp) | a small telemetry agent: seven components, no god class |
-| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `38` |
+| [`compose.cpp`](examples/compose.cpp) | components, `keel::uses`, `optional`, the composition root |
+| [`interfaces.cpp`](examples/interfaces.cpp) | `implements`, `all`, `optional<all>`, build variants, a test with fakes |
+| [`lifecycle.cpp`](examples/lifecycle.cpp) | constructor, stages, destructor, `after`, `run`, rollback of a failed start |
+| [`runtime_choices.cpp`](examples/runtime_choices.cpp) | a factory component, `boot`, `choice`, `none`, `keel::run` with a member function |
+| [`stages.cpp`](examples/stages.cpp) | a custom stage (homing) driven by `run()`, and `keel::testing::up`/`down` |
+| [`named.cpp`](examples/named.cpp) | several instances of one class: `keel::named<Uart, "gps">` |
+| [`async.cpp`](examples/async.cpp) | execution policies, `keel::disable_async_for_debugging` |
+| [`introspection.cpp`](examples/introspection.cpp) | `init_order()`, `timings()`, `to_dot()` |
+| [`bundles.cpp`](examples/bundles.cpp) | `bundle`, several compositions, `require_valid`, `is_valid` |
+| [`telemetryd.cpp`](examples/telemetryd.cpp) | a small telemetry agent: several components, no god class |
+| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `44` |
 
 ## Requirements
 
 - A C++20 compiler and standard library. No other dependencies. No RTTI needed;
-  exceptions are used for errors.
+  exceptions are used for errors (`-fno-exceptions` is not supported).
 - Developed with Apple clang 17 on macOS. CI builds and runs the tests with GCC 11 and 14,
   Clang 15 and 21 (Ubuntu 24.04), Apple clang (macOS) and MSVC (Windows), in Debug and
   Release, plus AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer builds
@@ -199,19 +229,20 @@ cmake --install keel-build --prefix /opt/keel
 ```
 
 ```cmake
-find_package(keel 0.2 CONFIG REQUIRED)  # with -DCMAKE_PREFIX_PATH=/opt/keel
+find_package(keel 0.3 CONFIG REQUIRED)  # with -DCMAKE_PREFIX_PATH=/opt/keel
 target_link_libraries(app PRIVATE keel::keel)
 ```
 
-The installed package accepts the same minor version only (0.2.x for `0.2`): before 1.0, a
+The installed package accepts the same minor version only (0.3.x for `0.3`): before 1.0, a
 new minor version may change the API. Or copy [`keel.hpp`](keel.hpp) into your project and
 include it.
 
-**Threads.** keel runs `AsyncInit`/`AsyncStart` components on threads of their own, so it
-uses `std::thread`. The `keel::keel` target links `Threads::Threads`; without CMake, compile
-and link with `-pthread` on Linux. Async is opt-in, but once a component uses it, unrelated
-components may run at the same time, so dependencies they share must be thread-safe (see
-[Async startup](docs/async.md#what-async-requires-of-you)).
+**Threads.** The `keel::own_thread<...>` and `keel::parallel` policies run components on
+threads, so keel uses `std::thread`. The `keel::keel` target links `Threads::Threads`;
+without CMake, compile and link with `-pthread` on Linux. The default policy,
+`keel::sequential`, creates no thread. With another policy, keel takes care of the order;
+the thread safety of the components' own code is yours (see
+[Execution policies](docs/execution-policies.md#what-threads-require-of-you)).
 
 ## Building the tests and examples
 
