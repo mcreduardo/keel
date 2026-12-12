@@ -1,17 +1,19 @@
-// Must not compile: keel::Optional<Metrics> would never find PrometheusMetrics, which derives
-// from Metrics but doesn't derive from keel::Provides<Metrics>.
+// Must not compile: keel::optional<Metrics> would never find PrometheusMetrics, which
+// derives from Metrics without declaring it in keel::implements<...>.
 #include <keel.hpp>
 
 struct Metrics {
     virtual ~Metrics() = default;
 };
+struct PrometheusMetrics : Metrics {};
+struct Server {
+    using dependencies = keel::uses<keel::optional<Metrics>>;
+    explicit Server(dependencies) {}
+};
 
-class PrometheusMetrics : public keel::Component<>, public Metrics {};
-
-class Server : public keel::Component<keel::Optional<Metrics>> {};
-
-static_assert(!keel::isValid<Server, PrometheusMetrics>, "isValid disagrees with compose");
+using Parts = keel::composition<Server, PrometheusMetrics>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Server, PrometheusMetrics>();
+    keel::app<Parts> app;
 }

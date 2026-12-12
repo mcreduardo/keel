@@ -1,16 +1,16 @@
-// Must not compile: keel::Provides<const Storage> could never match a dependency. It is
-// rejected where the component is constructed; isValid, which sees no use of it, can't
-// tell.
+// Must not compile: keel::implements<const Storage> could never match a dependency.
 #include <keel.hpp>
 
 struct Storage {
     virtual ~Storage() = default;
 };
+struct DiskStorage : Storage {
+    using provides = keel::implements<const Storage>;
+};
 
-class DiskStorage : public keel::Component<>, public keel::Provides<const Storage>, public Storage {};
-
-static_assert(keel::isValid<DiskStorage>, "isValid disagrees with compose");
+using Parts = keel::composition<DiskStorage>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<DiskStorage>();
+    keel::app<Parts> app;
 }

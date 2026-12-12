@@ -1,17 +1,19 @@
-// Must not compile: Spellcheck derives from Plugin without keel::Provides<Plugin>, so the
-// keel::Optional<keel::All<Plugin>> would silently be empty.
+// Must not compile: Spellcheck derives from Plugin without declaring it in
+// keel::implements<...>, so keel::optional<keel::all<Plugin>> would silently be empty.
 #include <keel.hpp>
 
 struct Plugin {
     virtual ~Plugin() = default;
 };
+struct Spellcheck : Plugin {};
+struct PluginMenu {
+    using dependencies = keel::uses<keel::optional<keel::all<Plugin>>>;
+    explicit PluginMenu(dependencies) {}
+};
 
-class Spellcheck : public keel::Component<>, public Plugin {};
-
-class PluginMenu : public keel::Component<keel::Optional<keel::All<Plugin>>> {};
-
-static_assert(!keel::isValid<PluginMenu, Spellcheck>, "isValid disagrees with compose");
+using Parts = keel::composition<PluginMenu, Spellcheck>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<PluginMenu, Spellcheck>();
+    keel::app<Parts> app;
 }

@@ -1,21 +1,28 @@
-// Must not compile: keel::All<HealthCheck> is never empty, and every provider of
-// HealthCheck is in an option that may not be picked. Depend on keel::Optional<keel::All<HealthCheck>>.
+// Must not compile: keel::all<HealthCheck> is never empty, and every provider of HealthCheck
+// is in an option that may not be picked. Depend on keel::optional<keel::all<HealthCheck>>.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
-
-class Config : public keel::Component<> {};
-class DiskCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
-class NetCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
-struct Checks : keel::Choice<DiskCheck, NetCheck, keel::None> {
-    static Pick choose(const Config&) { return pick<DiskCheck>(); }
+struct Config {};
+struct DiskCheck : HealthCheck {
+    using provides = keel::implements<HealthCheck>;
 };
-class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {};
+struct NetCheck : HealthCheck {
+    using provides = keel::implements<HealthCheck>;
+};
+struct Checks : keel::choice<DiskCheck, NetCheck, keel::none> {
+    static selection choose(const Config&) { return select<DiskCheck>(); }
+};
+struct HealthEndpoint {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    explicit HealthEndpoint(dependencies) {}
+};
 
-static_assert(!keel::isValid<keel::Boot<Config>, HealthEndpoint, Checks>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, HealthEndpoint, Checks>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, HealthEndpoint, Checks>();
+    keel::app<Parts> app;
 }

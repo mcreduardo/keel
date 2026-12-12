@@ -1,16 +1,22 @@
-// Must not compile: Wrapper provides Storage and lists keel::Optional<Storage>, which names
+// Must not compile: Wrapper provides Storage and lists keel::optional<Storage>, which names
 // Wrapper too: a cycle, not an ambiguity, though DiskStorage provides it as well.
 #include <keel.hpp>
 
 struct Storage {
     virtual ~Storage() = default;
 };
+struct DiskStorage : Storage {
+    using provides = keel::implements<Storage>;
+};
+struct Wrapper : Storage {
+    using dependencies = keel::uses<keel::optional<Storage>>;
+    using provides = keel::implements<Storage>;
+    explicit Wrapper(dependencies) {}
+};
 
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {};
-class Wrapper : public keel::Component<keel::Optional<Storage>>, public keel::Provides<Storage>, public Storage {};
-
-static_assert(!keel::isValid<Wrapper, DiskStorage>, "isValid disagrees with compose");
+using Parts = keel::composition<Wrapper, DiskStorage>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Wrapper, DiskStorage>();
+    keel::app<Parts> app;
 }

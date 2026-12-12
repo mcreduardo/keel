@@ -1,15 +1,15 @@
-// Must not compile: Storage is not a component of the App, and nothing provides it.
+// Must not compile: Storage is not a component of the app, and nothing provides it.
 #include <keel.hpp>
 
 struct Storage {
     virtual ~Storage() = default;
 };
+struct DiskStorage : Storage {};
 
-class DiskStorage : public keel::Component<>, public Storage {};
-
-static_assert(keel::isValid<DiskStorage>, "isValid disagrees with compose");
+using Parts = keel::composition<DiskStorage>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<DiskStorage>();
-    app.getComponent<Storage>();
+    keel::app<Parts> app;
+    app.find<Storage>();
 }

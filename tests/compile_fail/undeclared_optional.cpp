@@ -1,15 +1,15 @@
-// Must not compile: findComponent<Metrics>() needs keel::Optional<Metrics> in the list.
+// Must not compile: find<Metrics>() needs keel::optional<Metrics> in keel::uses<...>.
 #include <keel.hpp>
 
-class Metrics : public keel::Component<> {};
-
-class Server : public keel::Component<> {
-public:
-    Server() { findComponent<Metrics>(); }
+struct Metrics {};
+struct Server {
+    using dependencies = keel::uses<>;
+    explicit Server(dependencies d) { d.find<Metrics>(); }
 };
 
-static_assert(keel::isValid<Metrics, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Metrics, Server>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Metrics, Server>();
+    keel::app<Parts> app;
 }

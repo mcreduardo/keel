@@ -1,18 +1,18 @@
-// Must not compile: keel::All<keel::Optional<Plugin>> is written keel::Optional<keel::All<Plugin>>.
-// The getAll call adds no second error.
+// Must not compile: keel::all<keel::optional<Plugin>> is written keel::optional<keel::all<Plugin>>.
+// The all() call adds no second error.
 #include <keel.hpp>
 
 struct Plugin {
     virtual ~Plugin() = default;
 };
-
-class PluginMenu : public keel::Component<keel::All<keel::Optional<Plugin>>> {
-public:
-    PluginMenu() { getAll<Plugin>(); }
+struct PluginMenu {
+    using dependencies = keel::uses<keel::all<keel::optional<Plugin>>>;
+    explicit PluginMenu(dependencies d) { d.all<Plugin>(); }
 };
 
-static_assert(!keel::isValid<PluginMenu>, "isValid disagrees with compose");
+using Parts = keel::composition<PluginMenu>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<PluginMenu>();
+    keel::app<Parts> app;
 }

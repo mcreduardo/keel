@@ -2,14 +2,14 @@
 // &&-qualified.
 #include <keel.hpp>
 
-class Cli : public keel::Component<> {
-public:
+struct Cli {
     int execute() && { return 0; }
 };
 
-static_assert(keel::isValid<Cli>, "isValid disagrees with compose");
+using Parts = keel::composition<Cli>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Cli>();
+    keel::app<Parts> app;
     return app.run(&Cli::execute) == 0 ? 0 : 1;
 }

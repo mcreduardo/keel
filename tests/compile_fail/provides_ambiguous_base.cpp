@@ -1,6 +1,5 @@
 // Must not compile: DiskStorage derives from Storage twice (through Reader and Writer), so a
-// Storage& to it would be ambiguous. No component refers to Storage, so the root's
-// getComponent<Storage>() reports it.
+// Storage& to it would be ambiguous. The root's get<Storage>() adds no second error.
 #include <keel.hpp>
 
 struct Storage {
@@ -8,12 +7,14 @@ struct Storage {
 };
 struct Reader : Storage {};
 struct Writer : Storage {};
+struct DiskStorage : Reader, Writer {
+    using provides = keel::implements<Storage>;
+};
 
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public Reader, public Writer {};
-
-static_assert(keel::isValid<DiskStorage>, "isValid disagrees with compose");
+using Parts = keel::composition<DiskStorage>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<DiskStorage>();
-    app.getComponent<Storage>();
+    keel::app<Parts> app;
+    app.get<Storage>();
 }

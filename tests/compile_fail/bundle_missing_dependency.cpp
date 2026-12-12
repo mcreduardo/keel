@@ -1,15 +1,22 @@
 // Must not compile: the Http bundle needs Logger, from a bundle that isn't composed.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
-class Router : public keel::Component<Logger> {};
-class HttpServer : public keel::Component<Router> {};
+struct Logger {};
+struct Router {
+    using dependencies = keel::uses<Logger>;
+    explicit Router(dependencies) {}
+};
+struct HttpServer {
+    using dependencies = keel::uses<Router>;
+    explicit HttpServer(dependencies) {}
+};
 
-using Core = keel::Bundle<Logger>;
-using Http = keel::Bundle<Router, HttpServer>;
+using Core = keel::bundle<Logger>;
+using Http = keel::bundle<Router, HttpServer>;
 
-static_assert(!keel::isValid<Http>, "isValid disagrees with compose");
+using Parts = keel::composition<Http>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    keel::App<Http> app;
+    keel::app<Parts> app;
 }

@@ -5,14 +5,23 @@
 struct Storage {
     virtual ~Storage() = default;
 };
+struct A;
+struct B : Storage {
+    using provides = keel::implements<Storage>;
+};
+struct C : Storage {
+    using dependencies = keel::uses<A>;
+    using provides = keel::implements<Storage>;
+    explicit C(dependencies) {}
+};
+struct A {
+    using dependencies = keel::uses<Storage>;
+    explicit A(dependencies) {}
+};
 
-class A;
-class B : public keel::Component<>, public keel::Provides<Storage>, public Storage {};
-class C : public keel::Component<A>, public keel::Provides<Storage>, public Storage {};
-class A : public keel::Component<Storage> {};
-
-static_assert(!keel::isValid<A, B, C>, "isValid disagrees with compose");
+using Parts = keel::composition<A, B, C>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<A, B, C>();
+    keel::app<Parts> app;
 }

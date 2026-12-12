@@ -1,16 +1,18 @@
-// Must not compile: LateCheck provides HealthCheck, its only provider, and lists
-// keel::After<HealthCheck>: it would come after itself.
+// Must not compile: LateCheck provides HealthCheck, its only provider, and orders after
+// HealthCheck: it would come after itself.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
+struct LateCheck : HealthCheck {
+    using ordering = keel::after<HealthCheck>;
+    using provides = keel::implements<HealthCheck>;
+};
 
-class LateCheck : public keel::Component<keel::After<HealthCheck>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-
-static_assert(!keel::isValid<LateCheck>, "isValid disagrees with compose");
+using Parts = keel::composition<LateCheck>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<LateCheck>();
+    keel::app<Parts> app;
 }

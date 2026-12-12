@@ -1,20 +1,25 @@
-// Must not compile: AllChecks provides HealthCheck and lists keel::All<HealthCheck>. It is
+// Must not compile: AllChecks provides HealthCheck and lists keel::all<HealthCheck>. It is
 // an option of a choice, but the cycle is the one error.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
-
-class DiskCheck : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
-class AllChecks : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-struct Checks : keel::Choice<AllChecks, keel::None> {
-    static Pick choose() { return pick<AllChecks>(); }
+struct DiskCheck : HealthCheck {
+    using provides = keel::implements<HealthCheck>;
+};
+struct AllChecks : HealthCheck {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    using provides = keel::implements<HealthCheck>;
+    explicit AllChecks(dependencies) {}
+};
+struct Checks : keel::choice<AllChecks, keel::none> {
+    static selection choose() { return select<AllChecks>(); }
 };
 
-static_assert(!keel::isValid<Checks, DiskCheck>, "isValid disagrees with compose");
+using Parts = keel::composition<Checks, DiskCheck>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Checks, DiskCheck>();
+    keel::app<Parts> app;
 }

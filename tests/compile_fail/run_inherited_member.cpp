@@ -5,12 +5,12 @@
 struct Loop {
     int serve() { return 0; }
 };
+struct Server : Loop {};
 
-class Server : public keel::Component<>, public Loop {};
-
-static_assert(keel::isValid<Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Server>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Server>();
+    keel::app<Parts> app;
     return app.run(&Server::serve);
 }

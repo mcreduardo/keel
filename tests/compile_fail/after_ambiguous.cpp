@@ -1,18 +1,23 @@
-// Must not compile: keel::After<Storage> names one Storage, and two components provide it.
-// keel::After<keel::All<Storage>> would come after both.
+// Must not compile: keel::after<Storage> names one Storage, and two components provide it.
+// keel::after<keel::all<Storage>> would come after both.
 #include <keel.hpp>
 
 struct Storage {
     virtual ~Storage() = default;
 };
+struct DiskStorage : Storage {
+    using provides = keel::implements<Storage>;
+};
+struct MemoryStorage : Storage {
+    using provides = keel::implements<Storage>;
+};
+struct Backup {
+    using ordering = keel::after<Storage>;
+};
 
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {};
-class MemoryStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {};
-
-class Backup : public keel::Component<keel::After<Storage>> {};
-
-static_assert(!keel::isValid<Backup, DiskStorage, MemoryStorage>, "isValid disagrees with compose");
+using Parts = keel::composition<Backup, DiskStorage, MemoryStorage>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Backup, DiskStorage, MemoryStorage>();
+    keel::app<Parts> app;
 }

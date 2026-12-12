@@ -1,13 +1,13 @@
-// Must not compile: a nested bundle contains Settings, which isn't a component.
+// Must not compile: a nested bundle contains int, which isn't a component.
 #include <keel.hpp>
 
-struct Settings {};
-class Logger : public keel::Component<> {};
+struct Logger {};
 
-using Core = keel::Bundle<Logger, keel::Bundle<Settings>>;
+using Core = keel::bundle<Logger, keel::bundle<int>>;
 
-static_assert(!keel::isValid<Core>, "isValid disagrees with compose");
+using Parts = keel::composition<Core>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Core>();
+    keel::app<Parts> app;
 }

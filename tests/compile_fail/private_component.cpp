@@ -1,10 +1,13 @@
-// Must not compile: Hidden derives from keel::Component<> privately.
+// Must not compile: Hidden's default constructor is private, so keel can't construct it.
 #include <keel.hpp>
 
-class Hidden : keel::Component<> {};
+class Hidden {
+    Hidden() = default;
+};
 
-static_assert(!keel::isValid<Hidden>, "isValid disagrees with compose");
+using Parts = keel::composition<Hidden>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Hidden>();
+    keel::app<Parts> app;
 }

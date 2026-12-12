@@ -1,4 +1,4 @@
-// The analysis keel::compose<...> and keel::isValid<...> share (Analysis).
+// The analysis an app and keel::is_valid<...> share (Analysis).
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
@@ -8,6 +8,7 @@
 #include "type_name.hpp"
 #include "lists.hpp"
 #include "layout.hpp"
+#include "declarations.hpp"
 #include "component_info.hpp"
 #include "diagnostics.hpp"
 #include "composition.hpp"
@@ -38,27 +39,42 @@ struct ListInfo {
     }();
 
     // A type listed twice is reported once, at its second entry. The traits after
-    // NotAComponent need a complete class.
-    template <class C, std::size_t I>
+    // NotAComponent need a complete class. An external is only held, so only its type is checked.
+    template <class C, std::size_t I, bool external>
     static auto check() {
+        using Info = ComponentInfo<C>;
         if constexpr (earlier<I> == 1) {
             return Outcome<DuplicateComponent<C>>{};
         } else if constexpr (earlier<I> > 1) {
             return Outcome<Passed>{};
-        } else if constexpr (!derivesFromComponent<C>) {
+        } else if constexpr (!isComponentType<C>) {
             return Outcome<NotAComponent<C>>{};
-        } else if constexpr (hiddenBase<AsyncInit, C>) {
-            return Outcome<InaccessibleBase<C, AsyncInit>>{};
-        } else if constexpr (hiddenBase<AsyncStart, C>) {
-            return Outcome<InaccessibleBase<C, AsyncStart>>{};
+        } else if constexpr (external) {
+            return Outcome<Passed>{};
         } else if constexpr (std::is_abstract_v<C>) {
             return Outcome<AbstractComponent<C>>{};
+        } else if constexpr (hiddenDeclaration<C>) {
+            return Outcome<PrivateDeclaration<C>>{};
+        } else if constexpr (std::is_same_v<typename Info::UsesDeclaration, Wrong<uses>>) {
+            return Outcome<WrongDeclaration<C, uses<>>>{};
+        } else if constexpr (std::is_same_v<typename Info::OrderingDeclaration, Wrong<after>>) {
+            return Outcome<WrongDeclaration<C, after<>>>{};
+        } else if constexpr (std::is_same_v<typename Info::ProvidesDeclaration, Wrong<implements>>) {
+            return Outcome<WrongDeclaration<C, implements<>>>{};
+        } else if constexpr (std::is_same_v<typename Info::LifecycleDeclaration, Wrong<stages>>) {
+            return Outcome<WrongDeclaration<C, stages<>>>{};
+        } else if constexpr (!std::is_void_v<FirstNotDerived<C>>) {
+            return Outcome<NotDerivedFromInterface<C, FirstNotDerived<C>>>{};
+        } else if constexpr (!std::is_nothrow_destructible_v<C>) {
+            return Outcome<ThrowingDestructor<C>>{};
+        } else if constexpr (!constructible<C>) {
+            return Outcome<ConstructorMismatch<C, typename Info::UsesDeclaration>>{};
         } else {
             return Outcome<Passed>{};
         }
     }
-    template <class C, std::size_t I>
-    using Check = typename decltype(check<C, I>())::type;
+    template <class C, std::size_t I, bool external>
+    using Check = typename decltype(check<C, I, external>())::type;
 };
 
 template <class List>
@@ -73,17 +89,17 @@ template <class... Ts>
 inline constexpr std::size_t listSize<TypeList<Ts...>> = sizeof...(Ts);
 
 // The outcomes, each Passed or a failure, in the order they are reported.
-template <class List, class Indices>
+template <class List, class Externals, class Indices>
 struct ListOutcomes;
-template <class... Cs, std::size_t... Is>
-struct ListOutcomes<ListInfo<Cs...>, std::index_sequence<Is...>> {
-    using type = TypeList<typename ListInfo<Cs...>::template Check<Cs, Is>...>;
+template <class... Cs, class Externals, std::size_t... Is>
+struct ListOutcomes<ListInfo<Cs...>, Externals, std::index_sequence<Is...>> {
+    using type = TypeList<typename ListInfo<Cs...>::template Check<Cs, Is, contains<Cs, Externals>>...>;
 };
 
 // A list with a duplicate is not checked further: the duplicate is the one error.
 template <bool uniqueEntries, class Info, class C, class Entries = EntriesOf<C>>
 struct ComponentOutcomes {
-    using type = TypeList<ComponentListCheck<ComponentOf<C>>>;
+    using type = TypeList<DuplicateDependency<C>>;
 };
 template <class Info, class C, class... Entries>
 struct ComponentOutcomes<true, Info, C, TypeList<Entries...>> {
@@ -96,7 +112,66 @@ struct ComponentsOutcomes<Info, TypeList<Cs...>> {
     using type = Concat<TypeList<>, typename ComponentOutcomes<uniqueEntriesOf<Cs>, Info, Cs>::type...>;
 };
 
-// choose()'s signature: `static Pick choose(T&...)`, each T a reference.
+// Stage S's up and down compile for C.
+template <class C, class S>
+concept canDo = requires(C& c) {
+    S::up(c);
+    S::down(c);
+};
+
+// Each stage C takes part in that the app has is doable; a class written for keel that could do
+// one of the app's stages declares its lifecycle (or opts out with keel::stages<>).
+template <class C, class AppStages, class Declared = StagesOf<C>>
+struct StageOutcomesOf;
+template <class C, class... As, class... Ss>
+struct StageOutcomesOf<C, TypeList<As...>, TypeList<Ss...>> {
+    template <class S>
+    using One = std::conditional_t<!contains<S, TypeList<As...>> || canDo<C, S>, Passed, CannotDoStage<C, S>>;
+    using Undeclared = FirstOr<Concat<TypeList<>, std::conditional_t<canDo<C, As>, TypeList<As>, TypeList<>>...>, void>;
+    static constexpr bool forgot =
+        ComponentInfo<C>::writtenForKeel && !ComponentInfo<C>::nestedLifecycle && !std::is_void_v<Undeclared>;
+    using type = Concat<TypeList<One<Ss>...>,
+                        std::conditional_t<forgot, TypeList<UndeclaredLifecycle<C, Undeclared>>, TypeList<>>>;
+};
+
+// A stage some component takes part in and the app lacks: one error per stage, naming the components.
+template <class S, class Components>
+struct TakingPart;
+template <class S, class... Cs>
+struct TakingPart<S, TypeList<Cs...>> {
+    using type = Concat<TypeList<>, std::conditional_t<contains<S, StagesOf<Cs>>, TypeList<Cs>, TypeList<>>...>;
+};
+template <class Missing, class Components>
+struct MissingStages;
+template <class... Ms, class Components>
+struct MissingStages<TypeList<Ms...>, Components> {
+    using type = TypeList<StageNotInApp<Ms, typename TakingPart<Ms, Components>::type>...>;
+};
+template <class AppStages, class Components>
+struct StagesNotInApp;
+template <class AppStages, class... Cs>
+struct StagesNotInApp<AppStages, TypeList<Cs...>> {
+    template <class Declared>
+    struct Lacking;
+    template <class... Ss>
+    struct Lacking<TypeList<Ss...>> {
+        using type = Concat<TypeList<>, std::conditional_t<contains<Ss, AppStages>, TypeList<>, TypeList<Ss>>...>;
+    };
+    using Missing = AppendNew<TypeList<>, Concat<TypeList<>, typename Lacking<StagesOf<Cs>>::type...>>;
+    using type = typename MissingStages<Missing, TypeList<Cs...>>::type;
+};
+
+template <class AppStages, class Components, class Externals>
+struct StageOutcomes {
+    using type = TypeList<>;  // AppStages void: a composition checked on its own
+};
+template <class... As, class... Cs, class Externals>
+struct StageOutcomes<TypeList<As...>, TypeList<Cs...>, Externals> {
+    using type = Concat<typename StagesNotInApp<TypeList<As...>, TypeList<Cs...>>::type,
+                        typename StageOutcomesOf<Cs, TypeList<As...>>::type...>;
+};
+
+// choose()'s signature: `static selection choose(T&...)`, each T a reference.
 template <class F, class Pick>
 struct ChooseSignature {
     static constexpr bool valid = false;
@@ -112,7 +187,7 @@ struct ChooseSignature<R (*)(Ps...) noexcept, Pick> : ChooseSignature<R (*)(Ps..
 template <class Ch>
 constexpr auto chooseOf() {
     if constexpr (requires { &Ch::choose; }) {
-        return ChooseSignature<decltype(&Ch::choose), typename Ch::Pick>{};
+        return ChooseSignature<decltype(&Ch::choose), typename Ch::selection>{};
     } else {
         return ChooseSignature<void, void>{};
     }
@@ -209,28 +284,43 @@ struct AllChooseOutcomes<Info, TypeList<Chs...>> {
 // isn't one reports that and nothing else (naming the components' checks reads their lists).
 // The list is keel::Boot<...>'s components, the main list's, then each choice's options'.
 // BootNotNeeded comes last, and only if nothing else failed: it would follow from most mistakes.
-template <class Expansion>
+template <class List, class Externals>
+struct WithoutImpl;
+template <class... Cs, class Externals>
+struct WithoutImpl<TypeList<Cs...>, Externals> {
+    using type = Concat<TypeList<>, std::conditional_t<contains<Cs, Externals>, TypeList<>, TypeList<Cs>>...>;
+};
+
+// The graph analysis runs only on a list of distinct, well-formed components, so a list that
+// isn't one reports that and nothing else (the components' checks read their declarations).
+// The list is the externals, keel::boot<...>'s components, the main list's, then each choice's
+// options'. BootNotNeeded comes last, and only if nothing else failed: it would follow from most
+// mistakes. AppStages: the app's stages (a TypeList), or void for a composition on its own.
+template <class Expansion, class AppStages>
 struct Analysis;
-template <class... Entries, class... Repeated>
-struct Analysis<Expanded<TypeList<Entries...>, TypeList<Repeated...>>> {
+template <class... Entries, class... Repeated, class AppStages>
+struct Analysis<Expanded<TypeList<Entries...>, TypeList<Repeated...>>, AppStages> {
     using L = Layout<TypeList<Entries...>>;
     using Universe = typename L::Universe;
+    using Externals = typename L::Externals;
     using List = typename UniverseInfo<Universe>::type;
-    using OfList = Concat<typename ListOutcomes<List, std::make_index_sequence<List::size>>::type,
+    using OfList = Concat<typename ListOutcomes<List, Externals, std::make_index_sequence<List::size>>::type,
                           typename ListingOutcomes<L>::type>;
     static constexpr bool wellFormed = allPassed<OfList>;
     using Components = std::conditional_t<wellFormed, Universe, TypeList<>>;
+    using Constructed = typename WithoutImpl<Components, Externals>::type;
     using Info = Composition<Components, typename L::Places>;
 
     using Checked = Concat<TypeList<DuplicateBundle<Repeated>...>, OfList,
-                           typename ComponentsOutcomes<Info, Components>::type,
-                           TypeList<std::conditional_t<(List::size > 0), Passed, EmptyComposition<>>,
+                           typename ComponentsOutcomes<Info, Constructed>::type,
+                           typename StageOutcomes<AppStages, Constructed, Externals>::type,
+                           TypeList<std::conditional_t<(List::size > listSize<Externals>), Passed, EmptyComposition<>>,
                                     std::conditional_t<Info::acyclic, Passed, DependencyCycle<typename Info::Cycle>>>>;
     // Instantiated only when they apply: std::conditional_t picks a type, ::type is read after.
     using Chosen = typename std::conditional_t<wellFormed && Info::acyclic,
                                                AllChooseOutcomes<Info, typename L::Choices>,
                                                std::type_identity<TypeList<>>>::type;
-    // compose<...> reports them (Report), keel::isValid<...> returns ok.
+    // An app reports them (Report), keel::is_valid<...> returns ok.
     using Outcomes = Concat<Checked, Chosen,
                             typename std::conditional_t<allPassed<Checked> && allPassed<Chosen>,
                                                         BootOutcomes<Info, typename L::Choices, typename L::BootList>,

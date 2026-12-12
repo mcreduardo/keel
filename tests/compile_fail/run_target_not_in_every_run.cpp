@@ -2,18 +2,18 @@
 // UplinkChoice picks it.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Uplink : public keel::Component<> {
-public:
+struct Config {};
+struct Uplink {
     int send() { return 0; }
 };
-struct UplinkChoice : keel::Choice<Uplink, keel::None> {
-    static Pick choose(const Config&) { return pick<Uplink>(); }
+struct UplinkChoice : keel::choice<Uplink, keel::none> {
+    static selection choose(const Config&) { return select<Uplink>(); }
 };
 
-static_assert(keel::isValid<keel::Boot<Config>, UplinkChoice>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, UplinkChoice>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, UplinkChoice>();
+    keel::app<Parts> app;
     return app.run(&Uplink::send);
 }

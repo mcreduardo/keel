@@ -1,11 +1,15 @@
 // Must not compile: Server needs Logger, and Logger is not composed.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
-class Server : public keel::Component<Logger> {};
+struct Logger {};
+struct Server {
+    using dependencies = keel::uses<Logger>;
+    explicit Server(dependencies) {}
+};
 
-static_assert(!keel::isValid<Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Server>();
+    keel::app<Parts> app;
 }

@@ -1,17 +1,21 @@
-// Must not compile: LateCheck provides HealthCheck and lists keel::After<HealthCheck>, which
-// names LateCheck too: a cycle, not an ambiguity, though Database provides it as well.
+// Must not compile: LateCheck provides HealthCheck and orders after HealthCheck, which names
+// LateCheck too: a cycle, not an ambiguity, though Database provides it as well.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
+struct Database : HealthCheck {
+    using provides = keel::implements<HealthCheck>;
+};
+struct LateCheck : HealthCheck {
+    using ordering = keel::after<HealthCheck>;
+    using provides = keel::implements<HealthCheck>;
+};
 
-class Database : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
-class LateCheck : public keel::Component<keel::After<HealthCheck>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-
-static_assert(!keel::isValid<LateCheck, Database>, "isValid disagrees with compose");
+using Parts = keel::composition<LateCheck, Database>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<LateCheck, Database>();
+    keel::app<Parts> app;
 }

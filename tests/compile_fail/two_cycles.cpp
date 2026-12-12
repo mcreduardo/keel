@@ -2,19 +2,35 @@
 // cycles without being on one, so the error must not name it.
 #include <keel.hpp>
 
-class A;
-class B;
-class C;
-class D;
-class Middle;
-class A : public keel::Component<B> {};
-class B : public keel::Component<A> {};
-class Middle : public keel::Component<A> {};
-class C : public keel::Component<Middle, D> {};
-class D : public keel::Component<C> {};
+struct A;
+struct B;
+struct C;
+struct D;
+struct Middle;
+struct A {
+    using dependencies = keel::uses<B>;
+    explicit A(dependencies) {}
+};
+struct B {
+    using dependencies = keel::uses<A>;
+    explicit B(dependencies) {}
+};
+struct Middle {
+    using dependencies = keel::uses<A>;
+    explicit Middle(dependencies) {}
+};
+struct C {
+    using dependencies = keel::uses<Middle, D>;
+    explicit C(dependencies) {}
+};
+struct D {
+    using dependencies = keel::uses<C>;
+    explicit D(dependencies) {}
+};
 
-static_assert(!keel::isValid<A, B, Middle, C, D>, "isValid disagrees with compose");
+using Parts = keel::composition<A, B, Middle, C, D>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<A, B, Middle, C, D>();
+    keel::app<Parts> app;
 }

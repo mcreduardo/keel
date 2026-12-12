@@ -1,4 +1,4 @@
-// keel::Boot<...> and keel::Choice<...>: boot first, then the choices, then only what was picked.
+// keel::boot<...> and keel::choice<...>: boot first, then the choices, then only what was picked.
 #include <keel.hpp>
 
 #include "check.hpp"
@@ -16,21 +16,19 @@ using Strings = std::vector<std::string>;
 
 Strings trace;
 
-class Args : public keel::Component<> {
-public:
-    explicit Args(std::string mode) : mode(std::move(mode)) { trace.push_back("init Args"); }
-    ~Args() override { trace.push_back("deinit Args"); }
+struct Args {
     std::string mode;
 };
 
-class Config : public keel::Component<Args> {
+class Config {
 public:
-    Config() { trace.push_back("init Config"); }
-    ~Config() override { trace.push_back("deinit Config"); }
+    using dependencies = keel::uses<Args>;
+    explicit Config(dependencies d) : mode_(d.get<Args>().mode) { trace.push_back("init Config"); }
+    ~Config() { trace.push_back("deinit Config"); }
     std::string mode() const { return mode_; }
 
 private:
-    std::string mode_ = getComponent<Args>().mode;
+    std::string mode_;
 };
 
 class Exporter {
@@ -39,54 +37,67 @@ public:
     virtual std::string name() const = 0;
 };
 
-class Tls : public keel::Component<Config> {
+class Tls {
 public:
-    Tls() { trace.push_back("init Tls"); }
-    ~Tls() override { trace.push_back("deinit Tls"); }
+    using dependencies = keel::uses<Config>;
+    explicit Tls(dependencies) { trace.push_back("init Tls"); }
+    ~Tls() { trace.push_back("deinit Tls"); }
 };
 
-class HttpExporter : public keel::Component<Tls>, public keel::Provides<Exporter>, public Exporter {
+class HttpExporter : public Exporter {
 public:
-    HttpExporter() { trace.push_back("init HttpExporter"); }
+    using dependencies = keel::uses<Tls>;
+    using provides = keel::implements<Exporter>;
+    explicit HttpExporter(dependencies) { trace.push_back("init HttpExporter"); }
     ~HttpExporter() override { trace.push_back("deinit HttpExporter"); }
     std::string name() const override { return "http"; }
 };
 
-class FileExporter : public keel::Component<Config>, public keel::Provides<Exporter>, public Exporter {
+class FileExporter : public Exporter {
 public:
-    FileExporter() {
+    using dependencies = keel::uses<Config>;
+    using provides = keel::implements<Exporter>;
+    explicit FileExporter(dependencies d) {
         trace.push_back("init FileExporter");
-        if (getComponent<Config>().mode() == "file-fails") throw std::runtime_error("disk full");
+        if (d.get<Config>().mode() == "file-fails") throw std::runtime_error("disk full");
     }
     ~FileExporter() override { trace.push_back("deinit FileExporter"); }
     std::string name() const override { return "file"; }
 };
 
-class Publisher : public keel::Component<Exporter, keel::Optional<Tls>> {
+class Publisher {
 public:
-    Publisher() { trace.push_back("init Publisher"); }
-    ~Publisher() override { trace.push_back("deinit Publisher"); }
-    std::string publish() const { return getComponent<Exporter>().name(); }
-    bool tls() const { return findComponent<Tls>() != nullptr; }
+    using dependencies = keel::uses<Exporter, keel::optional<Tls>>;
+    explicit Publisher(dependencies d) : exporter_(d.get<Exporter>()), tls_(d.find<Tls>()) {
+        trace.push_back("init Publisher");
+    }
+    ~Publisher() { trace.push_back("deinit Publisher"); }
+    std::string publish() const { return exporter_.name(); }
+    bool tls() const { return tls_ != nullptr; }
+
+private:
+    Exporter& exporter_;
+    Tls* tls_;
 };
 
-using Http = keel::Bundle<HttpExporter, Tls>;
+using Http = keel::bundle<HttpExporter, Tls>;
 
-struct Export : keel::Choice<Http, FileExporter> {
-    static Pick choose(const Config& config) {
+struct Export : keel::choice<Http, FileExporter> {
+    static selection choose(const Config& config) {
         trace.push_back("choose Export");
-        if (config.mode() == "http") return pick<Http>();
-        if (config.mode().starts_with("file")) return pick<FileExporter>();
+        if (config.mode() == "http") return select<Http>();
+        if (config.mode().starts_with("file")) return select<FileExporter>();
         throw std::runtime_error("unknown mode '" + config.mode() + "'");
     }
 };
 
-using App = keel::App<keel::Boot<Args, Config>, Publisher, Export>;
+using Parts = keel::composition<keel::external<Args>, keel::boot<Config>, Publisher, Export>;
+using App = keel::app<Parts>;
 
-static_assert(keel::isValid<keel::Boot<Args, Config>, Publisher, Export>);
-static_assert(App::initOrder().size() == 6);  // every component that may exist
-static_assert(App::initOrder()[0] == keel::detail::typeName<Args>());
-static_assert(App::initOrder()[1] == keel::detail::typeName<Config>());
+static_assert(keel::is_valid<Parts>);
+static_assert(App::init_order().size() == 6);  // every component that may exist
+static_assert(App::init_order()[0] == keel::type_name<Args>());
+static_assert(App::init_order()[1] == keel::type_name<Config>());
 
 template <class Fn>
 std::string errorOf(Fn fn) {
@@ -103,95 +114,119 @@ std::string errorOf(Fn fn) {
 TEST(boot_comes_up_first_then_only_the_picked_option_is_built) {
     trace.clear();
     {
-        App app(std::string("file"));
-        CHECK(app.getComponent<Publisher>().publish() == "file");
-        CHECK(!app.getComponent<Publisher>().tls());
+        Args args{"file"};
+        App app(args);
+        CHECK(app.get<Publisher>().publish() == "file");
+        CHECK(!app.get<Publisher>().tls());
     }
-    CHECK((trace == Strings{"init Args", "init Config", "choose Export", "init FileExporter", "init Publisher",
-                            "deinit Publisher", "deinit FileExporter", "deinit Config", "deinit Args"}));
+    CHECK((trace == Strings{"init Config", "choose Export", "init FileExporter", "init Publisher",
+                            "deinit Publisher", "deinit FileExporter", "deinit Config"}));
 }
 
 TEST(an_option_brings_its_own_dependencies) {
     trace.clear();
     {
-        App app(std::string("http"));
-        CHECK(app.getComponent<Publisher>().publish() == "http");
-        CHECK(app.getComponent<Publisher>().tls());  // Optional<Tls>: built with the Http option
-        CHECK(&app.getComponent<Exporter>() == &app.getComponent<HttpExporter>());
+        Args args{"http"};
+        App app(args);
+        CHECK(app.get<Publisher>().publish() == "http");
+        CHECK(app.get<Publisher>().tls());  // optional<Tls>: built with the Http option
+        CHECK(&app.get<Exporter>() == &app.get<HttpExporter>());
     }
-    CHECK((trace == Strings{"init Args", "init Config", "choose Export", "init Tls", "init HttpExporter",
-                            "init Publisher", "deinit Publisher", "deinit HttpExporter", "deinit Tls",
-                            "deinit Config", "deinit Args"}));
+    CHECK((trace == Strings{"init Config", "choose Export", "init Tls", "init HttpExporter", "init Publisher",
+                            "deinit Publisher", "deinit HttpExporter", "deinit Tls", "deinit Config"}));
 }
 
 TEST(a_failing_choose_destroys_boot_and_builds_nothing_else) {
     trace.clear();
-    CHECK(errorOf([] { App app(std::string("ftp")); }) == "unknown mode 'ftp'");
-    CHECK((trace == Strings{"init Args", "init Config", "choose Export", "deinit Config", "deinit Args"}));
+    Args args{"ftp"};
+    CHECK(errorOf([&] { App app(args); }) == "unknown mode 'ftp'");
+    CHECK((trace == Strings{"init Config", "choose Export", "deinit Config"}));
 }
 
 TEST(a_failing_constructor_after_the_choice_destroys_both_stages) {
     trace.clear();
-    CHECK(errorOf([] { App app(std::string("file-fails")); }) == "disk full");
-    CHECK((trace == Strings{"init Args", "init Config", "choose Export", "init FileExporter", "deinit Config",
-                            "deinit Args"}));
+    Args args{"file-fails"};
+    CHECK(errorOf([&] { App app(args); }) == "disk full");
+    CHECK((trace == Strings{"init Config", "choose Export", "init FileExporter", "deinit Config"}));
 }
 
-TEST(the_root_finds_what_was_built_and_says_why_not) {
-    App app(std::string("file"));
-    CHECK(app.getComponent<Config>().mode() == "file");
-    CHECK(app.getComponent<Exporter>().name() == "file");
-    CHECK(app.getComponent<Publisher>().publish() == "file");
-    CHECK(errorOf([&] { app.getComponent<Tls>(); }).find("wasn't picked") != std::string::npos);
+TEST(the_app_finds_what_was_built_and_says_why_not) {
+    Args args{"file"};
+    App app(args);
+    CHECK(app.get<Config>().mode() == "file");
+    CHECK(app.get<Exporter>().name() == "file");
+    CHECK(app.find<Tls>() == nullptr);
+    CHECK(app.find<HttpExporter>() == nullptr);
+    CHECK(errorOf([&] { app.get<Tls>(); }).find("wasn't picked") != std::string::npos);
+    bool keelError = false;
+    try {
+        app.get<Tls>();
+    } catch (const keel::error&) {
+        keelError = true;
+    }
+    CHECK(keelError);
 }
 
 TEST(run_constructs_both_stages) {
-    trace.clear();
-    CHECK(keel::run<App>(&Publisher::publish, std::string("http")) == "http");
+    Args args{"http"};
+    CHECK(keel::run<App>(&Publisher::publish, args) == "http");
 }
 
 TEST(to_dot_marks_boot_options_and_what_was_not_picked) {
-    App app(std::string("file"));
-    const std::string dot = app.toDot();
+    Args args{"file"};
+    App app(args);
+    const std::string dot = app.to_dot();
     CHECK(dot.find("Config\\nboot") != std::string::npos);
+    CHECK(dot.find("Args\\nexternal") != std::string::npos);
     CHECK(dot.find("option of") != std::string::npos);
     CHECK(dot.find("(not picked)") != std::string::npos);
-    CHECK(app.timings().size() == 4);  // Args, Config, FileExporter, Publisher
+    CHECK(app.timings().size() == 3);  // Config, FileExporter, Publisher
 }
 
 // Two independent choices, an empty option, and a component in options of both.
 namespace {
-class Port : public keel::Component<> {
+class Port {
 public:
     Port() { trace.push_back("init Port"); }
 };
-class Gps : public keel::Component<Port> {};
-class Mocap : public keel::Component<> {};
-class Radio : public keel::Component<Port> {};
-class Shell : public keel::Component<> {};
-class Flight : public keel::Component<keel::Optional<Gps>, keel::Optional<Radio>, keel::Optional<Shell>> {
+template <char>
+class Device {
 public:
-    std::string what() const {
-        return std::string(findComponent<Gps>() ? "gps" : "mocap") + (findComponent<Radio>() ? "+radio" : "") +
-               (findComponent<Shell>() ? "+shell" : "");
-    }
+    using dependencies = keel::uses<Port>;
+    explicit Device(dependencies) {}
+};
+using Gps = Device<'G'>;
+using Radio = Device<'R'>;
+class Mocap {};
+class Shell {};
+class Flight {
+public:
+    using dependencies = keel::uses<keel::optional<Gps>, keel::optional<Radio>, keel::optional<Shell>>;
+    explicit Flight(dependencies d)
+        : what_(std::string(d.find<Gps>() ? "gps" : "mocap") + (d.find<Radio>() ? "+radio" : "") +
+                (d.find<Shell>() ? "+shell" : "")) {}
+    const std::string& what() const { return what_; }
+
+private:
+    std::string what_;
 };
 
-struct Positioning : keel::Choice<keel::Bundle<Gps, Port>, Mocap> {
-    static Pick choose(const Args& args) {
-        return args.mode.find("gps") != std::string::npos ? pick<keel::Bundle<Gps, Port>>() : pick<Mocap>();
+struct Positioning : keel::choice<keel::bundle<Gps, Port>, Mocap> {
+    static selection choose(const Args& args) {
+        return args.mode.find("gps") != std::string::npos ? select<keel::bundle<Gps, Port>>() : select<Mocap>();
     }
 };
-struct Link : keel::Choice<keel::Bundle<Radio, Port>, keel::None> {
-    static Pick choose(const Args& args) {
-        return args.mode.find("radio") != std::string::npos ? pick<keel::Bundle<Radio, Port>>() : pick<keel::None>();
+struct Link : keel::choice<keel::bundle<Radio, Port>, keel::none> {
+    static selection choose(const Args& args) {
+        return args.mode.find("radio") != std::string::npos ? select<keel::bundle<Radio, Port>>()
+                                                            : select<keel::none>();
     }
 };
-struct Debug : keel::Choice<Shell, keel::None> {
-    static Pick choose() { return pick<keel::None>(); }  // reads nothing
+struct Debug : keel::choice<Shell, keel::none> {
+    static selection choose() { return select<keel::none>(); }  // reads nothing
 };
 
-using Drone = keel::App<keel::Boot<Args>, Flight, Positioning, Link, Debug>;
+using Drone = keel::app<keel::composition<keel::external<Args>, Flight, Positioning, Link, Debug>>;
 }  // namespace
 
 TEST(independent_choices_share_a_component_built_once) {
@@ -199,31 +234,11 @@ TEST(independent_choices_share_a_component_built_once) {
                                                 std::tuple{"mocap radio", "mocap+radio", 1},
                                                 std::tuple{"mocap", "mocap", 0}}) {
         trace.clear();
-        Drone app{std::string(mode)};
-        CHECK(app.getComponent<Flight>().what() == expected);
+        Args args{mode};
+        Drone app(args);
+        CHECK(app.get<Flight>().what() == expected);
         int inits = 0;
         for (const std::string& line : trace) inits += line == "init Port" ? 1 : 0;
         CHECK(inits == ports);
     }
-}
-
-// The App's arguments reach the components of the option picked too.
-namespace {
-class Sink : public keel::Component<> {
-public:
-    Sink(std::string& out, const std::string& label) { out += label; }
-};
-class Root : public keel::Component<> {
-public:
-    Root(std::string&, std::string) {}
-};
-struct Sinks : keel::Choice<Sink, keel::None> {
-    static Pick choose(const Root&) { return pick<Sink>(); }
-};
-}  // namespace
-
-TEST(components_of_an_option_get_the_app_arguments) {
-    std::string out;
-    keel::App<keel::Boot<Root>, Sinks> app(out, std::string("an rvalue"));
-    CHECK(out == "an rvalue");
 }

@@ -1,16 +1,19 @@
 // Must not compile: AnyChecks provides HealthCheck and lists
-// keel::Optional<keel::All<HealthCheck>>, which includes AnyChecks itself.
+// keel::optional<keel::all<HealthCheck>>, which includes AnyChecks itself.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
+struct AnyChecks : HealthCheck {
+    using dependencies = keel::uses<keel::optional<keel::all<HealthCheck>>>;
+    using provides = keel::implements<HealthCheck>;
+    explicit AnyChecks(dependencies) {}
+};
 
-class AnyChecks : public keel::Component<keel::Optional<keel::All<HealthCheck>>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-
-static_assert(!keel::isValid<AnyChecks>, "isValid disagrees with compose");
+using Parts = keel::composition<AnyChecks>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<AnyChecks>();
+    keel::app<Parts> app;
 }

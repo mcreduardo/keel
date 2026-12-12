@@ -1,17 +1,21 @@
-// Must not compile: Settings is in keel::Boot<...>, which comes up first, and depends on
+// Must not compile: Settings is in keel::boot<...>, which comes up first, and depends on
 // Vault, which isn't.
 #include <keel.hpp>
 
-class Vault : public keel::Component<> {};
-class Settings : public keel::Component<Vault> {};
-class Fast : public keel::Component<> {};
-class Small : public keel::Component<> {};
-struct Mode : keel::Choice<Fast, Small> {
-    static Pick choose(const Settings&) { return pick<Fast>(); }
+struct Vault {};
+struct Settings {
+    using dependencies = keel::uses<Vault>;
+    explicit Settings(dependencies) {}
+};
+struct Fast {};
+struct Small {};
+struct Mode : keel::choice<Fast, Small> {
+    static selection choose(const Settings&) { return select<Fast>(); }
 };
 
-static_assert(!keel::isValid<keel::Boot<Settings>, Vault, Mode>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Settings>, Vault, Mode>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Settings>, Vault, Mode>();
+    keel::app<Parts> app;
 }

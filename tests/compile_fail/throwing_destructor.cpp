@@ -1,13 +1,13 @@
-// Must not compile: the destructor is the component's deinit, so it must not throw.
+// Must not compile: keel destroys components during unwinding, so a destructor must not throw.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {
-public:
+struct Logger {
     ~Logger() noexcept(false) {}
 };
 
-static_assert(keel::isValid<Logger>, "isValid disagrees with compose");
+using Parts = keel::composition<Logger>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Logger>();
+    keel::app<Parts> app;
 }

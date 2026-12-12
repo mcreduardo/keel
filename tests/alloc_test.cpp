@@ -1,6 +1,5 @@
-// Lookups once constructed don't allocate: getComponent<T>(), findComponent<T>() (found or
-// not), through an interface or a choice's option, and App::getComponent<T>(). getAll<I>()
-// returns a vector, so it allocates that, once, and nothing else.
+// Lookups don't allocate: app::get<T>() and app::find<T>() (found or not), through an interface
+// or a choice's option, and a component's spans of keel::all<I> (keel owns the arrays).
 //
 // Its own executable, because it replaces the global operator new to count allocations.
 
@@ -47,25 +46,34 @@ namespace alloc {
 
 constexpr int rounds = 1000;
 
-class Config : public keel::Component<> {
-public:
+struct Config {
     bool redis = false;
 };
 
-class Logger : public keel::Component<> {};
+struct Logger {};
 
-class Metrics : public keel::Component<> {};
+struct Metrics {};
 
 class Cache {
 public:
     virtual ~Cache() = default;
 };
 
-class RedisCache : public keel::Component<Config>, public keel::Provides<Cache>, public Cache {};
-class MemoryCache : public keel::Component<Config>, public keel::Provides<Cache>, public Cache {};
+class RedisCache : public Cache {
+public:
+    using dependencies = keel::uses<Config>;
+    using provides = keel::implements<Cache>;
+    explicit RedisCache(dependencies) {}
+};
+class MemoryCache : public Cache {
+public:
+    using dependencies = keel::uses<Config>;
+    using provides = keel::implements<Cache>;
+    explicit MemoryCache(dependencies) {}
+};
 
-struct CacheChoice : keel::Choice<RedisCache, MemoryCache> {
-    static Pick choose(const Config& config) { return config.redis ? pick<RedisCache>() : pick<MemoryCache>(); }
+struct CacheChoice : keel::choice<RedisCache, MemoryCache> {
+    static selection choose(const Config& config) { return config.redis ? select<RedisCache>() : select<MemoryCache>(); }
 };
 
 class Check {
@@ -73,72 +81,52 @@ public:
     virtual ~Check() = default;
 };
 
-class DiskCheck : public keel::Component<>, public keel::Provides<Check>, public Check {};
-class NetCheck : public keel::Component<>, public keel::Provides<Check>, public Check {};
+class DiskCheck : public Check {
+public:
+    using provides = keel::implements<Check>;
+};
+class NetCheck : public Check {
+public:
+    using provides = keel::implements<Check>;
+};
 
 class Plugin {
 public:
     virtual ~Plugin() = default;
 };
 
-// Looks up its dependencies on demand, as a test would from a running component.
-class Server : public keel::Component<Logger, keel::Optional<Metrics>, Cache,
-                                      keel::All<Check>, keel::Optional<keel::All<Plugin>>> {
+class Server {
 public:
-    void lookUpOne(const Logger* logger, const Cache* cache) const {
-        CHECK(&getComponent<Logger>() == logger);
-        CHECK(findComponent<Metrics>() == nullptr);  // not composed
-        CHECK(&getComponent<Cache>() == cache);      // the option picked
-    }
-    std::size_t checks() const { return getAll<Check>().size(); }
-    std::size_t plugins() const { return getAll<Plugin>().size(); }
+    using dependencies =
+        keel::uses<Logger, keel::optional<Metrics>, Cache, keel::all<Check>, keel::optional<keel::all<Plugin>>>;
+    explicit Server(dependencies d) : deps(d) {}
+    dependencies deps;
 };
 
-class Client : public keel::Component<Server, keel::Optional<Logger>> {
-public:
-    void lookUpOne(const Server* server, const Logger* logger) const {
-        CHECK(&getComponent<Server>() == server);
-        CHECK(findComponent<Logger>() == logger);  // composed
-    }
-};
+using App = keel::app<keel::composition<keel::boot<Config>, Logger, Metrics, CacheChoice, DiskCheck, NetCheck, Server>>;
 
 }  // namespace alloc
 
 using namespace alloc;
 
-TEST(lookups_once_constructed_do_not_allocate) {
-    auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
-    const Server& server = app.getComponent<Server>();
-    const Client& client = app.getComponent<Client>();
-    const Logger* logger = &app.getComponent<Logger>();
-    const Cache* cache = &app.getComponent<MemoryCache>();  // Config::redis is false
+TEST(lookups_do_not_allocate) {
+    App app;
+    const Logger* logger = &app.get<Logger>();
+    const Cache* cache = &app.get<MemoryCache>();  // Config::redis is false
+    std::size_t checks = 0;
     const std::size_t count = allocationsOf([&] {
         for (int i = 0; i < rounds; ++i) {
-            server.lookUpOne(logger, cache);
-            client.lookUpOne(&server, logger);
-            CHECK(&app.getComponent<Logger>() == logger);
-            CHECK(&app.getComponent<Cache>() == cache);  // an option, from the root
+            CHECK(&app.get<Logger>() == logger);
+            CHECK(&app.get<Cache>() == cache);  // an option
+            CHECK(app.find<RedisCache>() == nullptr);  // the option not picked
+            CHECK(app.find<Metrics>() != nullptr);
+            const Server& server = app.get<Server>();
+            CHECK(&server.deps.get<Cache>() == cache);
+            CHECK(server.deps.find<Metrics>() == app.find<Metrics>());
+            checks += server.deps.all<Check>().size();
+            CHECK(server.deps.all<Plugin>().empty());
         }
     });
     CHECK(count == 0);
-}
-
-TEST(get_all_allocates_only_its_result) {
-    auto app = keel::compose<keel::Boot<Config>, Logger, CacheChoice, DiskCheck, NetCheck, Server, Client>();
-    const Server& server = app.getComponent<Server>();
-    std::size_t found = 0;
-    // MSVC's debug standard library also allocates a bookkeeping object for each vector,
-    // even an empty one.
-#if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
-    constexpr std::size_t perVector = 2;
-#else
-    constexpr std::size_t perVector = 1;
-#endif
-    CHECK(allocationsOf([&] {
-              for (int i = 0; i < rounds; ++i) found += server.checks();
-          }) == perVector * rounds);  // one vector each
-    CHECK(found == 2 * rounds);
-    CHECK(allocationsOf([&] {
-              for (int i = 0; i < rounds; ++i) found += server.plugins();
-          }) == (perVector - 1) * rounds);  // no provider: an empty vector
+    CHECK(checks == 2 * rounds);
 }

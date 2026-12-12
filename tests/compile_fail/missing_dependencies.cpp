@@ -1,14 +1,20 @@
-// Must not compile: two components each miss a dependency. Both are reported, one error
-// each (COUNT_ERRORS doesn't apply: two mistakes, two errors).
+// Must not compile: two components each miss a dependency. Both are reported, one error each.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
-class Config : public keel::Component<> {};
-class Server : public keel::Component<Logger> {};
-class Exporter : public keel::Component<Config> {};
+struct Logger {};
+struct Config {};
+struct Server {
+    using dependencies = keel::uses<Logger>;
+    explicit Server(dependencies) {}
+};
+struct Exporter {
+    using dependencies = keel::uses<Config>;
+    explicit Exporter(dependencies) {}
+};
 
-static_assert(!keel::isValid<Server, Exporter>, "isValid disagrees with compose");
+using Parts = keel::composition<Server, Exporter>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Server, Exporter>();
+    keel::app<Parts> app;
 }

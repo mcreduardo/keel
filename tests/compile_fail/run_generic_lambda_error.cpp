@@ -2,10 +2,11 @@
 // add "not callable".
 #include <keel.hpp>
 
-class Cli : public keel::Component<> {};
+struct Cli {};
 
-static_assert(keel::isValid<Cli>, "isValid disagrees with compose");
+using Parts = keel::composition<Cli>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    return keel::run<keel::App<Cli>>([](auto& running) { return running.nope(); });
+    return keel::run<keel::app<Parts>>([](auto& running) { return running.nope(); });
 }

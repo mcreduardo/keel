@@ -1,13 +1,14 @@
 // Must not compile: Sink is abstract. Compose a concrete implementation instead.
 #include <keel.hpp>
 
-class Sink : public keel::Component<> {
-public:
+struct Sink {
+    virtual ~Sink() = default;
     virtual void write() = 0;
 };
 
-static_assert(!keel::isValid<Sink>, "isValid disagrees with compose");
+using Parts = keel::composition<Sink>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Sink>();
+    keel::app<Parts> app;
 }

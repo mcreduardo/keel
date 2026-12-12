@@ -1,13 +1,19 @@
-// Must not compile: After orders like a dependency, so Worker -> After<Pool> ->
-// Worker is a cycle.
+// Must not compile: keel::after orders like a dependency, so Worker -> after<Pool> -> Worker
+// is a cycle.
 #include <keel.hpp>
 
-class Worker;
-class Pool : public keel::Component<Worker> {};
-class Worker : public keel::Component<keel::After<Pool>> {};
+struct Worker;
+struct Pool {
+    using dependencies = keel::uses<Worker>;
+    explicit Pool(dependencies) {}
+};
+struct Worker {
+    using ordering = keel::after<Pool>;
+};
 
-static_assert(!keel::isValid<Pool, Worker>, "isValid disagrees with compose");
+using Parts = keel::composition<Pool, Worker>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Pool, Worker>();
+    keel::app<Parts> app;
 }

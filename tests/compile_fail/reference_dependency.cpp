@@ -1,11 +1,15 @@
 // Must not compile: Server lists Config& instead of Config.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Server : public keel::Component<Config&> {};
+struct Config {};
+struct Server {
+    using dependencies = keel::uses<Config&>;
+    explicit Server(dependencies) {}
+};
 
-static_assert(!keel::isValid<Config, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Config, Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Config, Server>();
+    keel::app<Parts> app;
 }

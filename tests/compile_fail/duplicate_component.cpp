@@ -1,10 +1,11 @@
 // Must not compile: Logger is listed twice (three times, still one error).
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
+struct Logger {};
 
-static_assert(!keel::isValid<Logger, Logger, Logger>, "isValid disagrees with compose");
+using Parts = keel::composition<Logger, Logger, Logger>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Logger, Logger, Logger>();
+    keel::app<Parts> app;
 }

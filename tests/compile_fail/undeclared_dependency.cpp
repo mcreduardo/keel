@@ -1,15 +1,15 @@
-// Must not compile: Server uses Logger without listing it in keel::Component<...>.
+// Must not compile: Server uses Logger without listing it in keel::uses<...>.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
-
-class Server : public keel::Component<> {
-public:
-    Server() { getComponent<Logger>(); }
+struct Logger {};
+struct Server {
+    using dependencies = keel::uses<>;
+    explicit Server(dependencies d) { d.get<Logger>(); }
 };
 
-static_assert(keel::isValid<Logger, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Logger, Server>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Logger, Server>();
+    keel::app<Parts> app;
 }

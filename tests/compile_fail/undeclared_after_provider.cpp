@@ -1,17 +1,18 @@
-// Must not compile: keel::After<Metrics> would order nothing, since PrometheusMetrics
-// derives from Metrics but doesn't derive from keel::Provides<Metrics>.
+// Must not compile: keel::after<Metrics> would order nothing, since PrometheusMetrics
+// derives from Metrics without declaring it in keel::implements<...>.
 #include <keel.hpp>
 
 struct Metrics {
     virtual ~Metrics() = default;
 };
+struct PrometheusMetrics : Metrics {};
+struct Server {
+    using ordering = keel::after<Metrics>;
+};
 
-class PrometheusMetrics : public keel::Component<>, public Metrics {};
-
-class Server : public keel::Component<keel::After<Metrics>> {};
-
-static_assert(!keel::isValid<Server, PrometheusMetrics>, "isValid disagrees with compose");
+using Parts = keel::composition<Server, PrometheusMetrics>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Server, PrometheusMetrics>();
+    keel::app<Parts> app;
 }

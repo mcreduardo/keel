@@ -80,47 +80,123 @@ using Report = typename ReportOf<typename FailuresOf<Outcomes>::type>::type;
 template <class Result>
 using Outcome = std::type_identity<Result>;
 
-// The component's constructor and compose<...> share this instantiation: a duplicate is one error.
-template <class Base>
-struct ComponentListCheck {
-    static_assert(Base::uniqueEntries,
-                  "keel: a dependency is listed twice in keel::Component<...> (T, keel::Optional<T>, "
-                  "keel::After<T>, keel::All<T>, keel::Optional<keel::All<T>> and keel::After<keel::All<T>> count "
-                  "as the same)");
+template <class Component>
+struct DuplicateDependency {
+    static_assert(fixed<DuplicateDependency>,
+                  "keel: the Component in DuplicateDependency<Component> lists a dependency twice across its "
+                  "keel::uses<...> and keel::after<...> (T, keel::optional<T>, keel::all<T>, "
+                  "keel::optional<keel::all<T>>, and T or keel::all<T> in keel::after<...>, count as the same)");
+};
+
+template <class Component, class Expected>
+struct WrongDeclaration {
+    static_assert(fixed<WrongDeclaration>,
+                  "keel: the Component in WrongDeclaration<Component, Expected> declares one of its aliases with "
+                  "the wrong kind; Expected is the kind it needs (shown empty, as keel::uses<>): `using "
+                  "dependencies` takes keel::uses<...>, `using ordering` keel::after<...>, `using provides` "
+                  "keel::implements<...>, `using lifecycle` keel::stages<...>. A specialization of "
+                  "keel::dependencies<C> (ordering, provides, lifecycle) derives from that kind");
+};
+
+template <class Component>
+struct PrivateDeclaration {
+    static_assert(fixed<PrivateDeclaration>,
+                  "keel: the Component in PrivateDeclaration<Component> declares dependencies, ordering, provides "
+                  "or lifecycle where keel can't read it: private or protected (the default in a class). Declare "
+                  "them under public:");
+};
+
+template <class Component, class Dependencies>
+struct ConstructorMismatch {
+    static_assert(fixed<ConstructorMismatch>,
+                  "keel: the Component in ConstructorMismatch<Component, Dependencies> can't be constructed the "
+                  "way keel constructs it: a class with `using dependencies = keel::uses<...>` needs a public "
+                  "constructor taking it, `explicit C(dependencies d)`; a class whose dependencies are declared "
+                  "from outside (keel::dependencies<C> specialized) needs one taking each entry in order (T&, "
+                  "T* for keel::optional<T>, std::span<I* const> for keel::all<I>); any other class needs a public "
+                  "default constructor");
+};
+
+template <class Expected, class Given>
+struct ExternalsMismatch {
+    static_assert(fixed<ExternalsMismatch>,
+                  "keel: an app's constructor takes the composition's keel::external<T> objects, in the order "
+                  "listed, as non-const lvalues, and nothing else: ExternalsMismatch<TypeList<Expected...>, "
+                  "TypeList<Given...>> shows what the composition lists and what was passed");
+};
+
+template <class Component>
+struct ThrowingDestructor {
+    static_assert(fixed<ThrowingDestructor>,
+                  "keel: the Component in ThrowingDestructor<Component> has a destructor that may throw "
+                  "(noexcept(false)): keel destroys components during unwinding, so a destructor must not throw");
+};
+
+template <class Stage, class Components>
+struct StageNotInApp {
+    static_assert(fixed<StageNotInApp>,
+                  "keel: the Components in StageNotInApp<Stage, TypeList<Components...>> take part in Stage (their "
+                  "`using lifecycle = keel::stages<...>`), and the app's lifecycle (its second template argument, "
+                  "keel::stages<keel::start_stop> by default) doesn't have Stage. Add Stage to the app's "
+                  "keel::stages<...>, or remove it from the components' lifecycles");
+};
+
+template <class Component, class Stage>
+struct CannotDoStage {
+    static_assert(fixed<CannotDoStage>,
+                  "keel: the Component in CannotDoStage<Component, Stage> takes part in Stage, and Stage::up(c) or "
+                  "Stage::down(c) doesn't compile for it (keel::start_stop needs `void start()` and "
+                  "`void stop() noexcept`)");
+};
+
+template <class Component, class Stage>
+struct UndeclaredLifecycle {
+    static_assert(fixed<UndeclaredLifecycle>,
+                  "keel: the Component in UndeclaredLifecycle<Component, Stage> is written for keel (it declares "
+                  "dependencies, ordering or provides) and could do Stage, one of the app's stages (it has "
+                  "start() and stop(), say), but declares no lifecycle, so keel would never call them. Declare "
+                  "`using lifecycle = keel::stages<Stage>;`, or `keel::stages<>` if they aren't for keel");
+};
+
+template <class Component>
+struct OwnThreadNotComposed {
+    static_assert(fixed<OwnThreadNotComposed>,
+                  "keel: keel::own_thread<...> lists the Component in OwnThreadNotComposed<Component>, which is not "
+                  "a component of the composition");
 };
 
 template <class Component, class Dependency>
 struct MissingDependency {
     static_assert(fixed<MissingDependency>,
                   "keel: missing dependency: the Component in MissingDependency<Component, Dependency> needs "
-                  "Dependency, and no composed component is or provides it.");
+                  "Dependency, and no component of the composition is or provides it.");
 };
 
 template <class Component, class Interface, class Providers>
 struct AmbiguousDependency {
     static_assert(fixed<AmbiguousDependency>,
                   "keel: ambiguous dependency: the Component in AmbiguousDependency<Component, Interface, "
-                  "TypeList<Providers...>> needs one Interface (as Interface, keel::Optional<Interface> or "
-                  "keel::After<Interface>), and each of the Providers is or provides it. Compose only one of "
-                  "them, depend on the one you want by its own type, depend on keel::All<Interface> to use all of "
-                  "them (keel::After<keel::All<Interface>> to come after all of them), or let configuration "
-                  "choose: make them options of one keel::Choice<...>, so that exactly one is built.");
+                  "TypeList<Providers...>> needs one Interface (as Interface, keel::optional<Interface> or in "
+                  "keel::after<...>), and each of the Providers is or provides it. Compose only one of them, "
+                  "depend on the one you want by its own type, depend on keel::all<Interface> to use all of them "
+                  "(keel::after<keel::all<Interface>> to come after all of them), or let configuration choose: "
+                  "make them options of one keel::choice<...>, so that exactly one is built.");
 };
 
 template <class Component, class Interface>
 struct MissingProvider {
     static_assert(fixed<MissingProvider>,
-                  "keel: the Component in MissingProvider<Component, Interface> lists keel::All<Interface>, which "
-                  "needs at least one provider, and no composed component is or provides Interface. Compose one, "
-                  "or depend on keel::Optional<keel::All<Interface>> if none is fine.");
+                  "keel: the Component in MissingProvider<Component, Interface> uses keel::all<Interface>, which "
+                  "needs at least one provider, and no component of the composition is or provides Interface. "
+                  "Compose one, or use keel::optional<keel::all<Interface>> if none is fine.");
 };
 
 template <class Component, class T, class Choice>
 struct NotInEveryRun {
     static_assert(fixed<NotInEveryRun>,
-                  "keel: the Component in NotInEveryRun<Component, T, Choice> requires T (for keel::All<T>, at "
+                  "keel: the Component in NotInEveryRun<Component, T, Choice> requires T (for keel::all<T>, at "
                   "least one provider), and T, or every provider of it, is in options of Choice that may not be "
-                  "picked when Component is there. Depend on keel::Optional<T> (keel::Optional<keel::All<T>>) and "
+                  "picked when Component is there. Use keel::optional<T> (keel::optional<keel::all<T>>) and "
                   "handle nullptr (none), put T or a provider of it in every option of Choice, or list it in the "
                   "main list. A component inside an option may require what the same option brings.");
 };
@@ -128,54 +204,55 @@ struct NotInEveryRun {
 template <class Component, class T>
 struct BootDependsOnMain {
     static_assert(fixed<BootDependsOnMain>,
-                  "keel: the Component in BootDependsOnMain<Component, T> is in keel::Boot<...>, which comes up "
+                  "keel: the Component in BootDependsOnMain<Component, T> is in keel::boot<...>, which comes up "
                   "before anything else, and depends on T, which is (or is provided by) a component outside "
-                  "keel::Boot<...>. Move T into keel::Boot<...> too, if a choice needs it, or move Component out.");
+                  "keel::boot<...>. Move T into keel::boot<...> too, if a choice needs it, or move Component out.");
 };
 
 template <class Component>
 struct BootNotNeeded {
     static_assert(fixed<BootNotNeeded>,
-                  "keel: the Component in BootNotNeeded<Component> is in keel::Boot<...>, but no keel::Choice's "
-                  "choose() reads it, directly or through its dependencies. keel::Boot<...> holds what the choices "
+                  "keel: the Component in BootNotNeeded<Component> is in keel::boot<...>, but no keel::choice's "
+                  "choose() reads it, directly or through its dependencies. keel::boot<...> holds what the choices "
                   "need, and only that: move Component to the main list.");
 };
 
 template <class... None>
 struct BootListedTwice {
     static_assert(fixed<BootListedTwice>,
-                  "keel: keel::Boot<...> is listed more than once; list every boot component in one keel::Boot<...>");
+                  "keel: keel::boot<...> is listed more than once; list every boot component in one keel::boot<...>");
 };
 
 template <class Choice>
 struct BadChoose {
     static_assert(fixed<BadChoose>,
-                  "keel: the Choice in BadChoose<Choice> needs one function `static Pick choose(const T&...)`: "
-                  "static, not a template, not overloaded, returning Pick (made by pick<Option>()), each parameter "
-                  "a reference to a component of keel::Boot<...> (or an interface one of them provides).");
+                  "keel: the Choice in BadChoose<Choice> needs one function `static selection choose(const T&...)`: "
+                  "static, not a template, not overloaded, returning selection (made by select<Option>()), each "
+                  "parameter a reference to a component of keel::boot<...> or an external (or an interface one of "
+                  "them provides).");
 };
 
 template <class Choice, class T>
 struct ChooseReadsOutsideBoot {
     static_assert(fixed<ChooseReadsOutsideBoot>,
                   "keel: the choose() of the Choice in ChooseReadsOutsideBoot<Choice, T> takes T, and T is not one "
-                  "component of keel::Boot<...> (nor provided by exactly one). Choices are made once keel::Boot<...> "
-                  "is up, before anything else is built: list T (or its provider) in keel::Boot<...>.");
+                  "component of keel::boot<...> or an external (nor provided by exactly one). Choices are made once "
+                  "keel::boot<...> is up, before anything else is built: list T (or its provider) in keel::boot<...>.");
 };
 
 template <class Choice, class Option>
 struct InvalidOption {
     static_assert(fixed<InvalidOption>,
                   "keel: the Option in InvalidOption<Choice, Option> can't be an option of Choice: an option is a "
-                  "component, a keel::Bundle<...> of components, or keel::None, and each is listed once. A "
-                  "keel::Choice or keel::Boot<...> can't be an option.");
+                  "component, a keel::bundle<...> of components, or keel::none, and each is listed once. A "
+                  "keel::choice, keel::boot<...> or keel::external<T> can't be an option.");
 };
 
 template <class Choice, class Component>
 struct ListedAndOption {
     static_assert(fixed<ListedAndOption>,
                   "keel: the Component in ListedAndOption<Choice, Component> is in an option of Choice and also in "
-                  "the main list or keel::Boot<...>, where it is always built. Keep one: in the option if it should "
+                  "the main list or keel::boot<...>, where it is always built. Keep one: in the option if it should "
                   "exist only when the option is picked.");
 };
 
@@ -183,27 +260,17 @@ template <class Component, class T, class Derived>
 struct UndeclaredProvider {
     static_assert(fixed<UndeclaredProvider>,
                   "keel: the Component in UndeclaredProvider<Component, T, Derived> depends on T (as T, "
-                  "keel::Optional<T>, keel::After<T>, keel::All<T>, ...), and Derived derives from T without "
-                  "providing it: keel matches exact types, so Derived isn't used as a T. Derive Derived from "
-                  "keel::Provides<T> too (publicly); if T is itself a component, compose T, or derive T from "
-                  "keel::Provides<T> so that its subclasses provide it; or depend on Derived.");
+                  "keel::optional<T>, keel::all<T>, in keel::after<...>, ...), and Derived derives from T without "
+                  "providing it: keel matches exact types, so Derived isn't used as a T. Declare it in Derived, "
+                  "`using provides = keel::implements<T>;`; or depend on Derived.");
 };
 
 template <class Component, class Interface>
 struct NotDerivedFromInterface {
     static_assert(fixed<NotDerivedFromInterface>,
-                  "keel: the Component in NotDerivedFromInterface<Component, Interface> derives from "
-                  "keel::Provides<Interface> but doesn't derive from "
-                  "Interface publicly and unambiguously (or Interface isn't defined at this point)");
-};
-
-template <class Component, class Base>
-struct InaccessibleBase {
-    static_assert(fixed<InaccessibleBase>,
-                  "keel: the Component in InaccessibleBase<Component, Base> derives from Base privately (the "
-                  "default for class), protectedly or more than once, so keel can't see it. Derive from Base "
-                  "publicly, once: class C : public keel::Component<...>, public Base; if a base class of "
-                  "Component already derives from Base, don't derive from it again.");
+                  "keel: the Component in NotDerivedFromInterface<Component, Interface> lists Interface in its "
+                  "keel::implements<...> but doesn't derive from Interface publicly and unambiguously (or "
+                  "Interface isn't defined at this point)");
 };
 
 // One error per mistaken provider of one interface.
@@ -213,19 +280,24 @@ struct ProviderFailures : Failures... {};
 template <class Component, class Entry>
 struct InvalidDependency {
     static_assert(fixed<InvalidDependency>,
-                  "keel: the Component in InvalidDependency<Component, Entry> lists Entry in its "
-                  "keel::Component<...>, which lists only dependencies, and Entry isn't one. It is a keel marker "
-                  "that is a base class (keel::Provides<I>, keel::AsyncInit, keel::AsyncStart: inherit it next "
-                  "to keel::Component<...>), a keel::Bundle<...> (list its "
-                  "components), keel::All<keel::Optional<I>> (write keel::Optional<keel::All<I>>), or names a "
-                  "type no dependency can name (T in T, keel::Optional<T>, keel::After<T> and keel::All<T> must be "
-                  "a class type, not a reference, not const/volatile, and not itself a keel marker)");
+                  "keel: the Component in InvalidDependency<Component, Entry> lists Entry in its keel::uses<...> "
+                  "or keel::after<...>, and Entry isn't a dependency: a keel::bundle<...> (list its components), "
+                  "keel::all<keel::optional<I>> (write keel::optional<keel::all<I>>), another keel declaration "
+                  "(keel::implements<...>, keel::stages<...>, ...), or a type no dependency can name (T in T, "
+                  "keel::optional<T> and keel::all<T> must be a class type, not a reference, not const/volatile)");
+};
+
+template <class Component, class Ordering>
+struct OrderingInUses {
+    static_assert(fixed<OrderingInUses>,
+                  "keel: the Component in OrderingInUses<Component, Ordering> lists keel::after<...> in its "
+                  "keel::uses<...>; ordering has its own declaration: `using ordering = keel::after<...>;`");
 };
 
 template <class Bundle>
 struct DuplicateBundle {
     static_assert(fixed<DuplicateBundle>,
-                  "keel: the Bundle in DuplicateBundle<Bundle> is reached more than once in compose<...> (listed "
+                  "keel: the Bundle in DuplicateBundle<Bundle> is reached more than once in the composition (listed "
                   "twice, or also inside another bundle). List it once.");
 };
 
@@ -238,16 +310,17 @@ struct DependencyCycle {
 template <class T>
 struct NotAComponent {
     static_assert(fixed<NotAComponent>,
-                  "keel: the T in NotAComponent<T> is in compose<...> but doesn't derive publicly, and once, "
-                  "from keel::Component<...> (or isn't defined at this point). A keel::Bundle<...> is expanded "
-                  "only when listed as is: not const, and not through a class derived from it");
+                  "keel: the T in NotAComponent<T> is in the composition but isn't a class keel can construct: "
+                  "not a class, not defined at this point, or one of keel's own markers (keel::external<T> "
+                  "belongs in the composition's top-level list, not in keel::boot<...> or a keel::bundle<...>). "
+                  "A keel::bundle<...> is expanded only when listed as is, not through a class derived from it");
 };
 
 template <class T>
 struct DuplicateComponent {
     static_assert(fixed<DuplicateComponent>,
-                  "keel: the T in DuplicateComponent<T> is listed more than once in compose<...> (counting the "
-                  "components of each keel::Bundle<...>: two bundles may both contain T)");
+                  "keel: the T in DuplicateComponent<T> is listed more than once in the composition (counting the "
+                  "components of each keel::bundle<...>: two bundles may both contain T)");
 };
 
 template <class T>
@@ -259,7 +332,7 @@ struct AbstractComponent {
 // A template only so that the assertion is dependent.
 template <class... None>
 struct EmptyComposition {
-    static_assert(fixed<EmptyComposition>, "keel: compose<...> needs at least one component");
+    static_assert(fixed<EmptyComposition>, "keel: a composition needs at least one component");
 };
 
 // Converts to anything and supports the usual operators, so the mistake in fn is the only
@@ -290,33 +363,32 @@ struct RunMistake {
 template <class T>
 struct NotInApp {
     static_assert(fixed<NotInApp>,
-                  "keel: getComponent<T>(): the T in NotInApp<T> is neither a component of this App nor provided "
-                  "by one. Keel matches exact types: a component that derives from T must also derive from "
-                  "keel::Provides<T> (for a subclass of a component T, T itself must)");
+                  "keel: get<T>() / find<T>(): the T in NotInApp<T> is neither a component of this app nor provided "
+                  "by one. keel matches exact types: a component that derives from T must also declare it, "
+                  "`using provides = keel::implements<T>;`");
 };
 template <class Interface, class Providers>
 struct AmbiguousInterface {
     static_assert(fixed<AmbiguousInterface>,
-                  "keel: getComponent<I>(): each of the Providers in AmbiguousInterface<I, TypeList<Providers...>> "
+                  "keel: get<I>() / find<I>(): each of the Providers in AmbiguousInterface<I, TypeList<Providers...>> "
                   "provides I: get a specific one by its own type (if I itself is one of them, compose only one), "
-                  "or make them options of one keel::Choice<...>");
+                  "or make them options of one keel::choice<...>");
 };
 
 template <class C, class MemberFunction>
 struct RunTargetNotComposed : RunMistake {
     static_assert(fixed<RunTargetNotComposed>,
                   "keel: run(&C::f) calls f on the component C (or on the one component that provides C), and "
-                  "the C in RunTargetNotComposed<C, F> is neither in this App's compose<...> list nor provided by "
-                  "one of its components. Keel matches exact types, and a member function inherited from a base "
-                  "class names the base: derive the component from keel::Provides<Base> too, or call it from a "
-                  "lambda");
+                  "the C in RunTargetNotComposed<C, F> is neither a component of this app nor provided by one. "
+                  "keel matches exact types, and a member function inherited from a base class names the base: "
+                  "declare it, `using provides = keel::implements<Base>;`, or call it from a lambda");
 };
 template <class Interface, class Providers>
 struct RunTargetAmbiguous : RunMistake {
     static_assert(fixed<RunTargetAmbiguous>,
                   "keel: run(&I::f) calls f on the one component that provides I, and each of the Providers in "
                   "RunTargetAmbiguous<I, TypeList<Providers...>> provides it: call it from a lambda on the one "
-                  "you want, or make them options of one keel::Choice<...>");
+                  "you want, or make them options of one keel::choice<...>");
 };
 // As a base, the composition mistake run(&C::f) runs into is reported once with the others.
 template <class Mistake>
@@ -326,8 +398,8 @@ struct RunTargetNotInEveryRun : RunMistake {
     static_assert(fixed<RunTargetNotInEveryRun>,
                   "keel: run(&C::f) calls f on the one component that is or provides C, and the C in "
                   "RunTargetNotInEveryRun<C, Choice> is only in options of Choice that may not be picked. Call it "
-                  "from a lambda that looks it up first (app.getComponent<C>() throws keel::Error when it isn't "
-                  "built), or run a member function of a component that is always there.");
+                  "from a lambda that looks it up first (app.find<C>() returns nullptr when it isn't built), or "
+                  "run a member function of a component that is always there.");
 };
 template <class MemberFunction>
 struct RunTargetNotCallable : RunMistake {
@@ -338,13 +410,13 @@ struct RunTargetNotCallable : RunMistake {
 template <class Fn>
 struct RunNotCallable : RunMistake {
     static_assert(fixed<RunNotCallable>,
-                  "keel: run(fn) needs fn callable with no arguments or with the App (App&), or a member function "
+                  "keel: run(fn) needs fn callable with no arguments or with the app (app&), or a member function "
                   "of a component (&C::f); the Fn in RunNotCallable<Fn> is neither");
 };
 template <class T>
 struct NotAnApp : RunMistake {
     static_assert(fixed<NotAnApp>,
-                  "keel: keel::run<AppType>(...) needs a keel::App<...>; the T in NotAnApp<T> isn't one");
+                  "keel: keel::run<AppType>(...) needs a keel::app<...>; the T in NotAnApp<T> isn't one");
 };
 
 }  // namespace detail

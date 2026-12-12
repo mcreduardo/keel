@@ -2,12 +2,15 @@
 // there are two Clocks, and the root can't get "the" Clock.
 #include <keel.hpp>
 
-class Clock : public keel::Component<>, public keel::Provides<Clock> {};
-class FakeClock : public Clock {};
+struct Clock {
+    using provides = keel::implements<Clock>;
+};
+struct FakeClock : Clock {};
 
-static_assert(keel::isValid<Clock, FakeClock>, "isValid disagrees with compose");
+using Parts = keel::composition<Clock, FakeClock>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Clock, FakeClock>();
-    app.getComponent<Clock>();
+    keel::app<Parts> app;
+    app.get<Clock>();
 }

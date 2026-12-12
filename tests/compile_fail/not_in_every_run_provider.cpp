@@ -5,16 +5,21 @@
 struct Sink {
     virtual ~Sink() = default;
 };
-
-class Config : public keel::Component<> {};
-class FileSink : public keel::Component<>, public keel::Provides<Sink>, public Sink {};
-struct Sinks : keel::Choice<FileSink, keel::None> {
-    static Pick choose(const Config&) { return pick<FileSink>(); }
+struct Config {};
+struct FileSink : Sink {
+    using provides = keel::implements<Sink>;
 };
-class Writer : public keel::Component<Sink> {};
+struct Sinks : keel::choice<FileSink, keel::none> {
+    static selection choose(const Config&) { return select<FileSink>(); }
+};
+struct Writer {
+    using dependencies = keel::uses<Sink>;
+    explicit Writer(dependencies) {}
+};
 
-static_assert(!keel::isValid<keel::Boot<Config>, Writer, Sinks>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Writer, Sinks>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Writer, Sinks>();
+    keel::app<Parts> app;
 }

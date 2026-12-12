@@ -1,13 +1,16 @@
-// Must not compile: keel::Optional<const Metrics> could never be found; components are
+// Must not compile: keel::optional<const Metrics> could never be found; components are
 // matched by their exact type.
 #include <keel.hpp>
 
-class Metrics : public keel::Component<> {};
+struct Metrics {};
+struct Server {
+    using dependencies = keel::uses<keel::optional<const Metrics>>;
+    explicit Server(dependencies) {}
+};
 
-class Server : public keel::Component<keel::Optional<const Metrics>> {};
-
-static_assert(!keel::isValid<Metrics, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Metrics, Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Metrics, Server>();
+    keel::app<Parts> app;
 }

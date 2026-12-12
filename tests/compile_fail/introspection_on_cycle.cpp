@@ -1,20 +1,27 @@
-// Must not compile: P and Q depend on each other. initOrder(), toDot() and timings() on the
-// App add no error of their own (the init order is incomplete).
+// Must not compile: P and Q depend on each other. init_order(), to_dot() and timings() on the
+// app add no error of their own (the init order is incomplete).
 #include <keel.hpp>
 
 #include <string>
 
-class P;
-class Q;
-class P : public keel::Component<Q> {};
-class Q : public keel::Component<P> {};
-class Logger : public keel::Component<> {};
+struct P;
+struct Q;
+struct P {
+    using dependencies = keel::uses<Q>;
+    explicit P(dependencies) {}
+};
+struct Q {
+    using dependencies = keel::uses<P>;
+    explicit Q(dependencies) {}
+};
+struct Logger {};
 
-static_assert(!keel::isValid<P, Q, Logger>, "isValid disagrees with compose");
+using Parts = keel::composition<P, Q, Logger>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<P, Q, Logger>();
-    constexpr auto order = decltype(app)::initOrder();
-    const std::string dot = app.toDot();
+    keel::app<Parts> app;
+    constexpr auto order = keel::app<Parts>::init_order();
+    const std::string dot = app.to_dot();
     return static_cast<int>(order.size() + dot.size() + app.timings().size());
 }

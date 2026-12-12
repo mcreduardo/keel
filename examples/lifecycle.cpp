@@ -1,11 +1,15 @@
-// lifecycle: constructor (init), start/stop, destructor (deinit), ordering-only
-// dependencies, the ways to drive an App, and what happens when startup fails.
+// lifecycle: constructor, start/stop, destructor, ordering-only dependencies, the ways to
+// drive an app, and what happens when startup fails.
 //
 //   construct (dependency order) -> start() -> ... -> stop() -> destroy;
 //   stop() and destruction in reverse order.
 //
+// start() and stop() are a stage, keel::start_stop: a component takes part if it says so,
+// `using lifecycle = keel::stages<keel::start_stop>;`. run(fn) brings the stages up, calls
+// fn, and brings them down.
+//
 // Build: c++ -std=c++20 -I.. lifecycle.cpp -o lifecycle     (Linux: add -pthread)
-// Run:   ./lifecycle            the three ways to drive an App
+// Run:   ./lifecycle            the ways to drive an app
 //        ./lifecycle --fail     the HttpServer's start() throws: watch the rollback
 
 #include "keel.hpp"
@@ -22,75 +26,85 @@ void say(std::string_view what, std::string_view component) {
                 component.data());
 }
 
-class Options : public keel::Component<> {
-public:
+// Parsed by main(), passed to the app: a keel::external.
+struct Options {
     Options(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) failStart = failStart || std::strcmp(argv[i], "--fail") == 0;
     }
     bool failStart = false;
 };
 
-class Logger : public keel::Component<> {
+class Logger {
 public:
-    Logger() { say("init", componentName()); }
-    ~Logger() override { say("deinit", componentName()); }
+    Logger() { say("init", "Logger"); }
+    ~Logger() { say("deinit", "Logger"); }
 };
 
-class Database : public keel::Component<Logger> {
+class Database {
 public:
-    Database() { say("init", componentName()); }              // connect
-    ~Database() override { say("deinit", componentName()); }  // disconnect
+    using dependencies = keel::uses<Logger>;
+    using lifecycle = keel::stages<keel::start_stop>;
 
-private:
-    void start() override { say("start", componentName()); }  // accept queries
-    void stop() noexcept override { say("stop", componentName()); }
+    explicit Database(dependencies) { say("init", "Database"); }  // connect
+    ~Database() { say("deinit", "Database"); }                     // disconnect
+
+    void start() { say("start", "Database"); }  // accept queries
+    void stop() noexcept { say("stop", "Database"); }
 };
 
 // Runs the schema migrations in its constructor. Nobody calls it, but the server must not
 // start serving before it has run.
-class Migrations : public keel::Component<Database> {
+class Migrations {
 public:
-    Migrations() { say("init", componentName()); }
+    using dependencies = keel::uses<Database>;
+    explicit Migrations(dependencies) { say("init", "Migrations"); }
 };
 
-// keel::After<Migrations>: ordering only (no access to Migrations).
-class HttpServer : public keel::Component<Options, Database, Logger, keel::After<Migrations>> {
+class HttpServer {
 public:
-    HttpServer() { say("init", componentName()); }  // bind the socket
-    ~HttpServer() override { say("deinit", componentName()); }
+    using dependencies = keel::uses<Options, Database, Logger>;
+    using ordering = keel::after<Migrations>;  // ordering only: no access to Migrations
+    using lifecycle = keel::stages<keel::start_stop>;
+
+    explicit HttpServer(dependencies d) : options_(d.get<Options>()) { say("init", "HttpServer"); }  // bind
+    ~HttpServer() { say("deinit", "HttpServer"); }
+
+    void start() {
+        if (options_.failStart) throw std::runtime_error("cannot listen on port 8080");
+        say("start", "HttpServer");  // accept connections once everything else is up
+    }
+    void stop() noexcept { say("stop", "HttpServer"); }  // stop accepting, before the Database stops
     int requests() const { return 3; }
 
 private:
-    void start() override {
-        if (getComponent<Options>().failStart) throw std::runtime_error("cannot listen on port 8080");
-        say("start", componentName());  // accept connections once everything else is up
-    }
-    void stop() noexcept override { say("stop", componentName()); }  // stop accepting, before the Database stops
+    const Options& options_;
 };
 
-using Server = keel::App<HttpServer, Migrations, Database, Logger, Options>;
+using Server = keel::app<keel::composition<keel::external<Options>, HttpServer, Migrations, Database, Logger>>;
 
 int main(int argc, char** argv) try {
+    Options options(argc, argv);
+
     std::printf("== run(fn): start, fn, stop; the destructor deinitializes\n");
     {
-        Server app(argc, argv);
+        Server app(options);  // constructs every component
         const int served = app.run([](Server& running) {
             std::printf("  ... running\n");
-            return running.getComponent<HttpServer>().requests();
+            return running.get<HttpServer>().requests();
         });
         std::printf("  run returned %d\n", served);
     }  // destroyed here, in reverse order
 
     std::printf("== keel::run with a member function\n");
-    const int served = keel::run<Server>(&HttpServer::requests, argc, argv);
+    const int served = keel::run<Server>(&HttpServer::requests, options);
     std::printf("  run returned %d\n", served);
 
-    std::printf("== step by step\n");
+    std::printf("== step by step, as a test would (keel::testing)\n");
     {
-        Server app(argc, argv);  // constructs every component
-        app.start();
+        Server app(options);
+        keel::testing::up<keel::start_stop>(app);
         std::printf("  ... running\n");
-        app.stop();  // the destructor would do it too
+        keel::testing::down<keel::start_stop>(app);  // the destructor would do it too
     }
 } catch (const std::exception& e) {
     // A failed start(): the components already started are stopped, then every component is

@@ -1,9 +1,9 @@
 // interfaces: depending on interfaces instead of concrete components.
 //
-//   public keel::Provides<I>        a base class: this component implements the interface I
-//   I                               in the list: the one provider of I (two: compile error)
-//   keel::All<I>                    every provider of I, at least one
-//   keel::Optional<keel::All<I>>    every provider of I, possibly none
+//   using provides = keel::implements<I>     this component implements I (and derives from it)
+//   I in keel::uses<...>                     the one provider of I (two: compile error)
+//   keel::all<I>                             every provider of I, at least one
+//   keel::optional<keel::all<I>>             every provider of I, possibly none
 //
 // The build variant is chosen in the composition root, and the "test" composes a smaller
 // app with fakes. A component that provides itself (Clock) can be replaced by a subclass.
@@ -16,10 +16,10 @@
 
 #include <cstdio>
 #include <exception>
+#include <span>
 #include <string>
-#include <vector>
 
-// Interfaces: plain abstract classes, not components.
+// Interfaces: plain abstract classes.
 struct Storage {
     virtual ~Storage() = default;
     virtual void put(const std::string& key, const std::string& value) = 0;
@@ -37,47 +37,56 @@ struct Plugin {
     virtual std::string name() const = 0;
 };
 
-// A component that provides itself: its subclasses provide Clock too, so a test can
+// A component that provides itself: its subclasses inherit the declaration, so a test can
 // compose a FakeClock in its place.
-class Clock : public keel::Component<>, public keel::Provides<Clock> {
+class Clock {
 public:
+    using provides = keel::implements<Clock>;
+    virtual ~Clock() = default;
     virtual long now() const { return 1700000000; }
 };
 
 // Two implementations of Storage; an app composes one of them. DiskStorage is also a
 // HealthCheck.
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public keel::Provides<HealthCheck>,
-                    public Storage,
-                    public HealthCheck {
+class DiskStorage : public Storage, public HealthCheck {
 public:
+    using provides = keel::implements<Storage, HealthCheck>;
     void put(const std::string& key, const std::string&) override { std::printf("  disk: put %s\n", key.c_str()); }
     std::string describe() const override { return "disk"; }
     bool healthy() const override { return true; }
     std::string name() const override { return "disk"; }
 };
 
-class MemoryStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {
+class MemoryStorage : public Storage {
 public:
+    using provides = keel::implements<Storage>;
     void put(const std::string& key, const std::string&) override { std::printf("  memory: put %s\n", key.c_str()); }
     std::string describe() const override { return "memory"; }
 };
 
-class Network : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {
+class Network : public HealthCheck {
 public:
+    using provides = keel::implements<HealthCheck>;
     bool healthy() const override { return true; }
     std::string name() const override { return "network"; }
 };
 
-class Compression : public keel::Component<>, public keel::Provides<Plugin>, public Plugin {
+class Compression : public Plugin {
 public:
+    using provides = keel::implements<Plugin>;
     std::string name() const override { return "compression"; }
 };
 
 // Depends on whichever Storage is composed, on every HealthCheck (at least one: a service
 // with nothing to report health about is a composition mistake), and on any plugins.
-class Service : public keel::Component<Storage, Clock, keel::All<HealthCheck>, keel::Optional<keel::All<Plugin>>> {
+class Service {
 public:
-    Service() { std::printf("  service: using %s storage\n", storage_.describe().c_str()); }
+    using dependencies = keel::uses<Storage, Clock, keel::all<HealthCheck>, keel::optional<keel::all<Plugin>>>;
+    explicit Service(dependencies d)
+        : storage_(d.get<Storage>()), clock_(d.get<Clock>()), checks_(d.all<HealthCheck>()),
+          plugins_(d.all<Plugin>()) {
+        std::printf("  service: using %s storage\n", storage_.describe().c_str());
+    }
 
     void handle() {
         storage_.put("answer@" + std::to_string(clock_.now()), "42");
@@ -88,10 +97,10 @@ public:
     }
 
 private:
-    Storage& storage_ = getComponent<Storage>();
-    const Clock& clock_ = getComponent<Clock>();
-    std::vector<HealthCheck*> checks_ = getAll<HealthCheck>();  // never empty
-    std::vector<Plugin*> plugins_ = getAll<Plugin>();           // possibly empty
+    Storage& storage_;
+    const Clock& clock_;
+    std::span<HealthCheck* const> checks_;  // never empty; valid as long as the Service
+    std::span<Plugin* const> plugins_;      // possibly empty
 };
 
 // The build variant is chosen in the composition root, not inside the components.
@@ -102,42 +111,58 @@ using SelectedStorage = DiskStorage;
 #endif
 
 // Test fakes: the same interfaces, recording the calls.
-class FakeStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {
+class FakeStorage : public Storage {
 public:
+    using provides = keel::implements<Storage>;
     void put(const std::string& key, const std::string&) override { lastKey = key; }
     std::string describe() const override { return "fake"; }
     std::string lastKey;
 };
 
-class FakeHealth : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {
+class FakeHealth : public HealthCheck {
 public:
+    using provides = keel::implements<HealthCheck>;
     bool healthy() const override { return true; }
     std::string name() const override { return "fake"; }
 };
 
-class FakeClock : public Clock {  // provides Clock: inherited from Clock's list
+class FakeClock : public Clock {  // provides Clock: the declaration is inherited
 public:
     long now() const override { return 42; }
 };
 
+using Production = keel::app<keel::composition<Service, SelectedStorage, Network, Compression, Clock>>;
+// Without FakeHealth this doesn't compile: Service needs at least one HealthCheck.
+using Test = keel::app<keel::composition<Service, FakeStorage, FakeHealth, FakeClock>>;
+
+// keel::app<keel::composition<Service, DiskStorage, MemoryStorage, Clock>>
+//   compile error: AmbiguousDependency<Service, Storage, TypeList<DiskStorage, MemoryStorage>>
+
 int main() try {
     std::printf("== production\n");
     {
-        auto app = keel::compose<Service, SelectedStorage, Network, Compression, Clock>();
-        app.getComponent<Service>().handle();
-        std::printf("  root sees %s storage\n", app.getComponent<Storage>().describe().c_str());  // by interface
+        Production app;
+        app.get<Service>().handle();
+        std::printf("  root sees %s storage\n", app.get<Storage>().describe().c_str());  // by interface
     }
 
     std::printf("== test: Service with fakes, nothing else\n");
     {
-        // Without FakeHealth this doesn't compile: Service needs at least one HealthCheck.
-        auto app = keel::compose<Service, FakeStorage, FakeHealth, FakeClock>();
-        app.getComponent<Service>().handle();
-        std::printf("  fake recorded: %s\n", app.getComponent<FakeStorage>().lastKey.c_str());
+        Test app;
+        app.get<Service>().handle();
+        std::printf("  fake recorded: %s\n", app.get<FakeStorage>().lastKey.c_str());
     }
 
-    // keel::compose<Service, DiskStorage, MemoryStorage, Clock>();
-    //   compile error: AmbiguousDependency<Service, Storage, TypeList<DiskStorage, MemoryStorage>>
+    std::printf("== unit test: no app, the dependencies passed by hand\n");
+    {
+        FakeStorage storage;
+        FakeClock clock;
+        FakeHealth health;
+        HealthCheck* checks[] = {&health};
+        Service service({storage, clock, checks, {}});  // in keel::uses<...> order; no plugins
+        service.handle();
+        std::printf("  fake recorded: %s\n", storage.lastKey.c_str());
+    }
 } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;

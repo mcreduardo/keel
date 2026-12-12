@@ -2,14 +2,21 @@
 // not one per component of Core.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Logger : public keel::Component<Config> {};
-class Router : public keel::Component<Logger> {};
-using Core = keel::Bundle<Config, Logger>;
-using Http = keel::Bundle<Core, Router>;
+struct Config {};
+struct Logger {
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies) {}
+};
+struct Router {
+    using dependencies = keel::uses<Logger>;
+    explicit Router(dependencies) {}
+};
+using Core = keel::bundle<Config, Logger>;
+using Http = keel::bundle<Core, Router>;
 
-static_assert(!keel::isValid<Core, Http>, "isValid disagrees with compose");
+using Parts = keel::composition<Core, Http>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Core, Http>();
+    keel::app<Parts> app;
 }

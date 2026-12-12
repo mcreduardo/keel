@@ -1,15 +1,21 @@
-// Must not compile: Server lists the Core bundle as an After dependency. A bundle only
-// groups components for compose<...>; it isn't a dependency.
+// Must not compile: Server orders after the Core bundle. A bundle only groups components for
+// a composition; it isn't a dependency.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Logger : public keel::Component<Config> {};
-using Core = keel::Bundle<Config, Logger>;
+struct Config {};
+struct Logger {
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies) {}
+};
+using Core = keel::bundle<Config, Logger>;
 
-class Server : public keel::Component<keel::After<Core>> {};
+struct Server {
+    using ordering = keel::after<Core>;
+};
 
-static_assert(!keel::isValid<Core, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Core, Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Core, Server>();
+    keel::app<Parts> app;
 }

@@ -1,4 +1,4 @@
-// A compose<...> list as a whole (Composition): providers, entry checks, graph and init order.
+// A composition as a whole (Composition): providers, entry checks, graph and construction order.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
@@ -6,6 +6,7 @@
 #include "markers.hpp"
 #include "type_list.hpp"
 #include "lists.hpp"
+#include "declarations.hpp"
 #include "component_info.hpp"
 #include "diagnostics.hpp"
 #include "graph.hpp"
@@ -20,36 +21,29 @@ namespace keel {
 
 namespace detail {
 
-// Asked for each I something refers to, since C++20 can't list a class's bases. Traits only:
-// evaluated for every component and referred type. The mistakes come last (`>= notDerived`).
-enum class Provision : unsigned char { none, declared, notDerived, inaccessible };
+// Whether C provides I: it lists I in keel::implements<...>, and derives from it publicly
+// (notDerived: listed, but C can't be used as an I). The mistakes come last (`>= notDerived`).
+enum class Provision : unsigned char { none, declared, notDerived };
 template <class C, class I>
 constexpr Provision provisionOf() {
-    if constexpr (!couldBeComponent<I>) {
+    if constexpr (!couldBeComponent<I> || !contains<I, ProvidesOf<C>>) {
         return Provision::none;
-    } else if constexpr (std::is_convertible_v<C*, Provides<I>*>) {
-        return std::is_convertible_v<C*, I*> ? Provision::declared : Provision::notDerived;
     } else {
-        return hiddenBase<Provides<I>, C> ? Provision::inaccessible : Provision::none;
+        return std::is_convertible_v<C*, I*> ? Provision::declared : Provision::notDerived;
     }
 }
 template <class C, class I>
 inline constexpr Provision provision = provisionOf<C, I>();
 
-template <class C, class I>
-inline constexpr bool providesBase = provision<C, I> == Provision::declared || provision<C, I> == Provision::notDerived;
-
 // Reported per mistaken provider.
 template <class C, class I>
 inline constexpr bool brokenProvider = provision<C, I> >= Provision::notDerived;
 template <class C, class I>
-using ProviderFailure = std::conditional_t<provision<C, I> == Provision::inaccessible, InaccessibleBase<C, Provides<I>>,
-                                           NotDerivedFromInterface<C, I>>;
+using ProviderFailure = NotDerivedFromInterface<C, I>;
 
-// Provides<T> listed by mistake, or a C that can't be used as a T, count too, so that
-// InvalidDependency or NotDerivedFromInterface is the one error.
+// A C that lists T but can't be used as a T counts too, so NotDerivedFromInterface is the one error.
 template <class T, class C>
-inline constexpr bool isProvider = std::is_same_v<T, C> || providesBase<C, T> || contains<T, ListedOf<C>>;
+inline constexpr bool isProvider = std::is_same_v<T, C> || contains<T, ProvidesOf<C>>;
 
 template <class T, class Entry>
 inline constexpr bool isDependencyOn = validEntry<Entry> && std::is_same_v<typename Split<Entry>::target, T>;
@@ -118,10 +112,11 @@ struct Composition<TypeList<Cs...>, PlacesT> {
     template <class T>
     using Providers = typename KeepIf<TypeList<Cs...>, providers<T>, Indices>::type;
 
-    // Where each component is (layout.hpp): keel::Boot<...>, always (boot or main list), or the
+    // Where each component is (layout.hpp): keel::boot<...> (or external), always, or the
     // options of each choice that contain it (bit o of masks[i][k]).
     using Places = PlacesT;
     static constexpr std::size_t choiceCount = Places::choiceCount;
+    static constexpr Row external{Places::template external<Cs>...};
     static constexpr Row boot{Places::template boot<Cs>...};
     static constexpr Row always{Places::template always<Cs>...};
     static constexpr std::array<typename Places::Masks, size> masks{Places::template masks<Cs>...};
@@ -237,7 +232,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         typename KeepIf<TypeList<ProviderFailure<Cs, T>...>, broken<T>, Indices>::type>::type;
 
     template <class T>
-    static constexpr Row dependents{dependsOn<T, Cs>...};
+    static constexpr Row dependents{(dependsOn<T, Cs> && !Places::template external<Cs>)...};
     template <class T>
     static constexpr std::size_t dependentCount = count(dependents<T>);
     static constexpr std::size_t first(const Row& row) {
@@ -253,9 +248,9 @@ struct Composition<TypeList<Cs...>, PlacesT> {
     template <class T>
     using RootBroken = std::conditional_t<(brokenCount<T> == 0 || dependentCount<T> > 0), Passed, Broken<T>>;
 
-    // For a dependency of C on T: the likely forgotten keel::Provides<T>.
+    // For a dependency of C on T: the likely forgotten keel::implements<T>.
     template <class C, class T>
-    static constexpr Row derived{(!std::is_same_v<C, Cs> && !isProvider<T, Cs> && implements<Cs, T>())...};
+    static constexpr Row derived{(!std::is_same_v<C, Cs> && !isProvider<T, Cs> && convertsTo<Cs, T>())...};
     template <class C, class T>
     using Derived = typename KeepIf<TypeList<Cs...>, derived<C, T>, Indices>::type;
 
@@ -267,8 +262,10 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         constexpr Use use = Split<Entry>::use;
         constexpr bool collection = use == Use::all || use == Use::optionalAll || use == Use::orderingAll;
         if constexpr (!validEntry<Entry>) {
-            if constexpr (std::is_same_v<Entry, FirstInvalidOn<Stripped<T>, EntriesOf<C>>>) {
-                return Outcome<InvalidDependency<C, Entry>>{};
+            if constexpr (isSpecializationOf<Entry, after>) {
+                return Outcome<OrderingInUses<C, Entry>>{};
+            } else if constexpr (std::is_same_v<Entry, FirstInvalidOn<Stripped<T>, EntriesOf<C>>>) {
+                return Outcome<InvalidDependency<C, typename Shown<Entry>::type>>{};
             } else {
                 return Outcome<Passed>{};  // one error per type the list is wrong about
             }
@@ -296,7 +293,9 @@ struct Composition<TypeList<Cs...>, PlacesT> {
     // is the likely mistake. A provider of T that lists a collection of T is a cycle, reported as one.
     template <class C, class T, Use use, class Subclass = FirstOr<Derived<C, T>, void>>
     static auto checkAbsent() {
-        if constexpr (!std::is_void_v<Subclass>) {
+        if constexpr (!std::is_void_v<Subclass> && !std::is_void_v<FirstInvalidOn<T, EntriesOf<Subclass>>>) {
+            return Outcome<Passed>{};  // Subclass's own list is wrong about T: that is the one error
+        } else if constexpr (!std::is_void_v<Subclass>) {
             return Outcome<UndeclaredProvider<C, T, Subclass>>{};
         } else if constexpr (use == Use::required) {
             return Outcome<MissingDependency<C, T>>{};
@@ -341,7 +340,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
     }
     // One constant per component, so the compiler's constexpr step limit applies per row.
     template <class C>
-    static constexpr Row row = rowOf<C>(EntriesOf<C>{});
+    static constexpr Row row = Places::template external<C> ? Row{} : rowOf<C>(EntriesOf<C>{});
 
     static constexpr Graph<size> graph{row<Cs>...};
     static constexpr TopologicalOrder<size> order = topologicalOrder(graph, boot);  // keel::Boot<...> first

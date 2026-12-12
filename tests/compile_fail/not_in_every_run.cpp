@@ -1,16 +1,23 @@
 // Must not compile: Dashboard requires Uplink, which exists only when UplinkChoice picks it.
-// Depend on keel::Optional<Uplink>.
+// Depend on keel::optional<Uplink>.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Uplink : public keel::Component<Config> {};
-struct UplinkChoice : keel::Choice<Uplink, keel::None> {
-    static Pick choose(const Config&) { return pick<Uplink>(); }
+struct Config {};
+struct Uplink {
+    using dependencies = keel::uses<Config>;
+    explicit Uplink(dependencies) {}
 };
-class Dashboard : public keel::Component<Uplink> {};
+struct UplinkChoice : keel::choice<Uplink, keel::none> {
+    static selection choose(const Config&) { return select<Uplink>(); }
+};
+struct Dashboard {
+    using dependencies = keel::uses<Uplink>;
+    explicit Dashboard(dependencies) {}
+};
 
-static_assert(!keel::isValid<keel::Boot<Config>, Dashboard, UplinkChoice>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Dashboard, UplinkChoice>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Dashboard, UplinkChoice>();
+    keel::app<Parts> app;
 }

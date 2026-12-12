@@ -3,38 +3,36 @@
 #include "check.hpp"
 
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
 
 std::vector<std::string> events;
 
-class Metrics : public keel::Component<> {
+class Metrics {
 public:
     Metrics() { events.push_back("init Metrics"); }
-    ~Metrics() override { events.push_back("deinit Metrics"); }
+    ~Metrics() { events.push_back("deinit Metrics"); }
 };
 
-class Router : public keel::Component<> {
+class Router {
 public:
     Router() { events.push_back("init Router"); }
 };
 
-class HttpServer : public keel::Component<Router, keel::Optional<Metrics>> {
+class HttpServer {
 public:
-    HttpServer() { events.push_back("init HttpServer"); }
-    ~HttpServer() override {
-        // Still reachable here: Metrics is destroyed after this component.
-        events.push_back(findComponent<Metrics>() != nullptr ? "deinit HttpServer, Metrics found"
-                                                              : "deinit HttpServer");
+    using dependencies = keel::uses<Router, keel::optional<Metrics>>;
+    explicit HttpServer(dependencies d) : metrics_(d.find<Metrics>()) { events.push_back("init HttpServer"); }
+    ~HttpServer() {
+        // Still usable here: Metrics is destroyed after this component.
+        events.push_back(metrics_ != nullptr ? "deinit HttpServer, Metrics found" : "deinit HttpServer");
     }
 
     Metrics* metrics() const { return metrics_; }
-    Metrics* findNow() const { return findComponent<Metrics>(); }
 
 private:
-    Metrics* metrics_ = findComponent<Metrics>();
+    Metrics* metrics_;
 };
 
 }  // namespace
@@ -42,8 +40,8 @@ private:
 TEST(an_absent_optional_dependency_is_nullptr) {
     events.clear();
     {
-        auto app = keel::compose<Router, HttpServer>();
-        CHECK(app.getComponent<HttpServer>().metrics() == nullptr);
+        keel::app<keel::composition<Router, HttpServer>> app;
+        CHECK(app.get<HttpServer>().metrics() == nullptr);
     }
     CHECK((events == std::vector<std::string>{"init Router", "init HttpServer", "deinit HttpServer"}));
 }
@@ -51,40 +49,37 @@ TEST(an_absent_optional_dependency_is_nullptr) {
 TEST(a_composed_optional_dependency_is_found_and_constructed_first) {
     events.clear();
     {
-        auto app = keel::compose<HttpServer, Router, Metrics>();  // Metrics listed last
-        CHECK(app.getComponent<HttpServer>().metrics() == &app.getComponent<Metrics>());
+        keel::app<keel::composition<HttpServer, Router, Metrics>> app;  // Metrics listed last
+        CHECK(app.get<HttpServer>().metrics() == &app.get<Metrics>());
     }
     // Construction and destruction both follow the optional dependency.
     CHECK((events == std::vector<std::string>{"init Router", "init Metrics", "init HttpServer",
                                               "deinit HttpServer, Metrics found", "deinit Metrics"}));
 }
 
-TEST(find_component_from_a_component_an_app_did_not_construct_is_an_error) {
-    auto absent = keel::compose<Router, HttpServer>();
-    CHECK(absent.getComponent<HttpServer>().findNow() == nullptr);
-    auto present = keel::compose<Router, Metrics, HttpServer>();
-    CHECK(present.getComponent<HttpServer>().findNow() == &present.getComponent<Metrics>());
-
-    // The lookup fails whether or not the optional dependency would be composed.
-    std::string error;
-    try {
-        HttpServer server;  // the lookup in its member initializer throws
-    } catch (const keel::Error& e) {
-        error = e.what();
-    }
-    CHECK(std::string_view(error).starts_with("keel: findComponent<"));
-    CHECK(error.find("an App didn't construct") != std::string::npos);
+TEST(a_test_passes_nullptr_for_an_optional_dependency) {
+    Router router;
+    HttpServer without({router, nullptr});
+    CHECK(without.metrics() == nullptr);
+    Metrics metrics;
+    HttpServer with({router, &metrics});
+    CHECK(with.metrics() == &metrics);
 }
 
 namespace {
 class Never;  // declared, never defined, never composed
-class Reporter : public keel::Component<keel::Optional<Never>> {
+class Reporter {
 public:
-    bool found() const { return findComponent<Never>() != nullptr; }
+    using dependencies = keel::uses<keel::optional<Never>>;
+    explicit Reporter(dependencies d) : found_(d.find<Never>() != nullptr) {}
+    bool found() const { return found_; }
+
+private:
+    bool found_;
 };
 }  // namespace
 
 TEST(an_optional_dependency_may_be_an_incomplete_type) {
-    auto app = keel::compose<Reporter>();
-    CHECK(!app.getComponent<Reporter>().found());
+    keel::app<keel::composition<Reporter>> app;
+    CHECK(!app.get<Reporter>().found());
 }

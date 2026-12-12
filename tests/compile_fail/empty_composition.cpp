@@ -1,10 +1,9 @@
 // Must not compile: the only bundle is empty, so there is nothing to compose.
 #include <keel.hpp>
 
-using Extras = keel::Bundle<>;
-
-static_assert(!keel::isValid<Extras>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::bundle<>>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Extras>();
+    keel::app<Parts> app;
 }

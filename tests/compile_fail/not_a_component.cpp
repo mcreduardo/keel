@@ -1,11 +1,11 @@
-// Must not compile: Settings doesn't derive from keel::Component<...>.
+// Must not compile: int isn't a class keel can construct.
 #include <keel.hpp>
 
-struct Settings {};
-class Logger : public keel::Component<> {};
+struct Logger {};
 
-static_assert(!keel::isValid<Logger, Settings>, "isValid disagrees with compose");
+using Parts = keel::composition<Logger, int>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Logger, Settings>();
+    keel::app<Parts> app;
 }

@@ -1,14 +1,15 @@
 // Must not compile: Fast is an option of Mode twice.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Fast : public keel::Component<> {};
-struct Mode : keel::Choice<Fast, Fast> {
-    static Pick choose(const Config&);
+struct Config {};
+struct Fast {};
+struct Mode : keel::choice<Fast, Fast> {
+    static selection choose(const Config&);
 };
 
-static_assert(!keel::isValid<keel::Boot<Config>, Mode>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Mode>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Mode>();
+    keel::app<Parts> app;
 }

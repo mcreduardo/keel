@@ -1,11 +1,15 @@
-// Must not compile: keel::Boot<...> without a choice; nothing reads Config before the rest.
+// Must not compile: keel::boot<...> without a choice; nothing reads Config before the rest.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Server : public keel::Component<Config> {};
+struct Config {};
+struct Server {
+    using dependencies = keel::uses<Config>;
+    explicit Server(dependencies) {}
+};
 
-static_assert(!keel::isValid<keel::Boot<Config>, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Server>();
+    keel::app<Parts> app;
 }

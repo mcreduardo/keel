@@ -1,18 +1,25 @@
-// Must not compile: RemoteChecks inherits both keel::Provides<HealthCheck> and the
-// keel::All<HealthCheck> entry of AllChecks, so it depends on itself.
+// Must not compile: RemoteChecks inherits both the keel::implements<HealthCheck> and the
+// keel::all<HealthCheck> of AllChecks, so it depends on itself.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
+struct Database : HealthCheck {
+    using provides = keel::implements<HealthCheck>;
+};
+struct AllChecks : HealthCheck {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    using provides = keel::implements<HealthCheck>;
+    explicit AllChecks(dependencies) {}
+};
+struct RemoteChecks : AllChecks {
+    using AllChecks::AllChecks;
+};
 
-class Database : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {};
-class AllChecks : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthCheck>,
-                  public HealthCheck {};
-class RemoteChecks : public AllChecks {};
-
-static_assert(!keel::isValid<RemoteChecks, Database>, "isValid disagrees with compose");
+using Parts = keel::composition<RemoteChecks, Database>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<RemoteChecks, Database>();
+    keel::app<Parts> app;
 }

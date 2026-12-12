@@ -1,60 +1,93 @@
-// The vocabulary for declaring components: Error, markers, Bundle, base classes. See docs/dependencies.md.
+// The vocabulary for declaring components and compositions. See docs/dependencies.md.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
 
 #include <stdexcept>
+#include <string_view>
 
 namespace keel {
 
-/// Composition and usage errors reported at runtime.
-class Error : public std::logic_error {
+/// Usage errors reported at runtime.
+class error : public std::logic_error {
 public:
     using std::logic_error::logic_error;
 };
 
-/// Optional dependency: findComponent<T>() returns it, or nullptr if absent (or in an option not picked).
+/// In keel::uses<...>: a dependency that may be absent; find<T>() returns it or nullptr.
 template <class T>
-struct Optional {};
+struct optional {};
 
-/// Ordering-only dependency: init after T if composed; After<All<I>>: after every provider of I. No access.
+/// In keel::uses<...>: every provider of the interface I, in construction order; all<I>() returns them.
+template <class I>
+struct all {};
+
+/// `using ordering = keel::after<...>;`: constructed and staged after these, without using them.
+/// Entries: T, or keel::all<I> (after every provider of I).
+template <class... Entries>
+struct after {};
+
+/// `using provides = keel::implements<...>;`: the interfaces a component can be found by, besides
+/// itself. The class must derive from each publicly.
+template <class... Interfaces>
+struct implements {};
+
+/// `using lifecycle = keel::stages<...>;`: the stages a component takes part in. As an app's
+/// second template argument: the app's stages, in the order they come up.
+template <class... Stages>
+struct stages {};
+
+/// The usual stage: start() once every component is constructed, stop() before any is destroyed.
+struct start_stop {
+    static constexpr std::string_view name = "start_stop";
+    template <class C>
+        requires requires(C& c) { c.start(); }
+    static void up(C& c) {
+        c.start();
+    }
+    template <class C>
+        requires requires(C& c) {
+            { c.stop() } noexcept;
+        }
+    static void down(C& c) noexcept {
+        c.stop();
+    }
+};
+
+/// A named group of components, listed in a composition in place of them.
+template <class... Components>
+struct bundle {};
+
+/// In a composition: components constructed before any keel::choice is made.
+template <class... Components>
+struct boot {};
+
+/// The empty option of a keel::choice: nothing is built.
+struct none {};
+
+/// In a composition: an object the caller owns and passes to the app's constructor by reference.
 template <class T>
-struct After {};
+struct external {};
 
-/// Base class: this component implements the interface I (derive from I publicly too).
-template <class I>
-struct Provides;  // defined in lists.hpp because of physical design limitations
-
-/// Dependency on every provider of the interface I, in init order.
-template <class I>
-struct All {};
-
-/// Base class that constructs (initializes) this component on a thread of its own.
-struct AsyncInit {};
-
-/// Base class that runs this component's start() on a thread of its own.
-struct AsyncStart {};
-
-/// A named group of components, listed in compose<...> or App<...> in place of them.
-template <class... Components>
-struct Bundle {};
-
-/// Listed in App<...>: components constructed before any keel::Choice is made.
-template <class... Components>
-struct Boot {};
-
-/// The empty option of a keel::Choice: nothing is built.
-struct None {};
-
-/// Base class of a decision made once the keel::Boot<...> components are constructed. Exactly one
-/// option (a component, a keel::Bundle<...> or keel::None) is built. The derived class defines
-/// `static Pick choose(const T&...)`, each T a component of keel::Boot<...>.
+/// Base class of a decision made once keel::boot<...> is constructed: exactly one option (a
+/// component, a keel::bundle<...> or keel::none) is built. The derived class defines
+/// `static selection choose(const T&...)`, each T a boot component or an external.
 template <class... Options>
-struct Choice;  // defined in lists.hpp because of physical design limitations
+struct choice;  // defined in lists.hpp because of physical design limitations
 
-/// The type of keel::disableAsyncForDebugging.
-struct DisableAsync {};
-/// First argument of an App's constructor: every component runs on the calling thread, in init order.
-inline constexpr DisableAsync disableAsyncForDebugging{};
+/// Execution policy: everything on the calling thread (the default).
+struct sequential {};
+/// Execution policy: each listed component's constructor, stages and destructor on one thread of
+/// its own, kept until the component is destroyed; the others on the calling thread.
+template <class... Components>
+struct own_thread {};
+/// Execution policy: constructors and up stages of independent components at the same time;
+/// down stages and destructors in reverse order on the calling thread.
+struct parallel {};
+
+/// The type of keel::disable_async_for_debugging.
+struct disable_async {};
+/// First argument of an app's constructor: everything on the calling thread, in construction order.
+inline constexpr disable_async disable_async_for_debugging{};
 
 }  // namespace keel

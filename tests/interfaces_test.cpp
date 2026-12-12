@@ -3,7 +3,9 @@
 #include "check.hpp"
 
 #include <cstddef>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -11,7 +13,7 @@ namespace {
 
 std::vector<std::string> events;
 
-// Interfaces: plain classes, not components.
+// Interfaces: plain classes.
 struct Storage {
     virtual ~Storage() = default;
     virtual std::string describe() const = 0;
@@ -22,12 +24,16 @@ struct HealthCheck {
     virtual bool healthy() const = 0;
 };
 
-// Provides two interfaces. HealthCheck is its second interface base, so a HealthCheck*
-// to it differs from a pointer to the component: lookups must return the subobject.
-class DiskStorage : public keel::Component<>, public keel::Provides<Storage>, public keel::Provides<HealthCheck>,
-                    public Storage,
-                    public HealthCheck {
+struct Labelled {
+    virtual ~Labelled() = default;
+    int label = 0;
+};
+
+// Provides two interfaces. HealthCheck is its last base, so a HealthCheck* to it differs from a
+// pointer to the component: lookups must return the subobject.
+class DiskStorage : public Labelled, public Storage, public HealthCheck {
 public:
+    using provides = keel::implements<Storage, HealthCheck>;
     DiskStorage() { events.push_back("init DiskStorage"); }
     ~DiskStorage() override { events.push_back("deinit DiskStorage"); }
 
@@ -35,109 +41,115 @@ public:
     bool healthy() const override { return true; }
 };
 
-class MemoryStorage : public keel::Component<>, public keel::Provides<Storage>, public Storage {
+class MemoryStorage : public Storage {
 public:
+    using provides = keel::implements<Storage>;
     MemoryStorage() { events.push_back("init MemoryStorage"); }
     std::string describe() const override { return "memory"; }
 };
 
 // Depends on whichever Storage is composed.
-class Service : public keel::Component<Storage> {
+class Service {
 public:
-    Service() { events.push_back("init Service, using " + storage_->describe()); }
-    ~Service() override {
+    using dependencies = keel::uses<Storage>;
+    explicit Service(dependencies d) : storage_(&d.get<Storage>()) {
+        events.push_back("init Service, using " + storage_->describe());
+    }
+    ~Service() {
         // Still usable: the provider is destroyed after this component.
-        events.push_back("deinit Service, using " + getComponent<Storage>().describe());
+        events.push_back("deinit Service, using " + storage_->describe());
     }
 
     Storage* storage() const { return storage_; }
-    std::string describeNow() const { return getComponent<Storage>().describe(); }
 
 private:
-    Storage* storage_ = &getComponent<Storage>();
+    Storage* storage_;
 };
 
-class Monitor : public keel::Component<keel::Optional<HealthCheck>> {
+class Monitor {
 public:
-    Monitor() { events.push_back("init Monitor"); }
+    using dependencies = keel::uses<keel::optional<HealthCheck>>;
+    explicit Monitor(dependencies d) : check_(d.find<HealthCheck>()) { events.push_back("init Monitor"); }
     HealthCheck* check() const { return check_; }
 
 private:
-    HealthCheck* check_ = findComponent<HealthCheck>();
+    HealthCheck* check_;
 };
 
-// Runs after every Storage, of which there may be several.
-class Backup : public keel::Component<keel::After<keel::All<Storage>>> {
+// Comes after every Storage, of which there may be several.
+class Backup {
 public:
+    using ordering = keel::after<keel::all<Storage>>;
     Backup() { events.push_back("init Backup"); }
-    ~Backup() override { events.push_back("deinit Backup"); }
+    ~Backup() { events.push_back("deinit Backup"); }
 };
+
+template <class... Cs>
+using App = keel::app<keel::composition<Cs...>>;
 
 }  // namespace
 
 TEST(a_dependency_on_an_interface_gets_its_provider) {
     events.clear();
     {
-        auto app = keel::compose<Service, DiskStorage>();  // the provider listed last
-        Storage& viaInterface = app.getComponent<Storage>();
-        CHECK(app.getComponent<Service>().storage() == &viaInterface);
-        CHECK(&viaInterface == static_cast<Storage*>(&app.getComponent<DiskStorage>()));
+        App<Service, DiskStorage> app;  // the provider listed last
+        Storage& viaInterface = app.get<Storage>();
+        CHECK(app.get<Service>().storage() == &viaInterface);
+        CHECK(&viaInterface == static_cast<Storage*>(&app.get<DiskStorage>()));
     }
     // The provider is constructed and destroyed like a required dependency.
     CHECK((events == std::vector<std::string>{"init DiskStorage", "init Service, using disk",
                                               "deinit Service, using disk", "deinit DiskStorage"}));
 }
 
-TEST(the_composition_root_picks_the_implementation) {
-    events.clear();
-    auto app = keel::compose<Service, MemoryStorage>();
-    CHECK(app.getComponent<Service>().storage()->describe() == "memory");
+TEST(the_composition_picks_the_implementation) {
+    App<Service, MemoryStorage> app;
+    CHECK(app.get<Service>().storage()->describe() == "memory");
 }
 
-TEST(the_root_gets_an_interface_subobject) {
-    auto app = keel::compose<DiskStorage>();
-    HealthCheck& check = app.getComponent<HealthCheck>();
-    CHECK(&check == static_cast<HealthCheck*>(&app.getComponent<DiskStorage>()));
-    CHECK(static_cast<void*>(&check) != static_cast<void*>(&app.getComponent<DiskStorage>()));
+TEST(the_app_gets_an_interface_subobject) {
+    App<DiskStorage> app;
+    HealthCheck& check = app.get<HealthCheck>();
+    CHECK(&check == static_cast<HealthCheck*>(&app.get<DiskStorage>()));
+    CHECK(static_cast<void*>(&check) != static_cast<void*>(&app.get<DiskStorage>()));
     CHECK(check.healthy());  // though no component refers to HealthCheck
+    CHECK(app.find<HealthCheck>() == &check);
 }
 
 TEST(an_optional_interface_gets_its_provider_or_nullptr) {
     {
-        auto app = keel::compose<Monitor, DiskStorage>();
-        CHECK(app.getComponent<Monitor>().check() == &app.getComponent<HealthCheck>());
-        CHECK(app.getComponent<Monitor>().check() == static_cast<HealthCheck*>(&app.getComponent<DiskStorage>()));
+        App<Monitor, DiskStorage> app;
+        CHECK(app.get<Monitor>().check() == &app.get<HealthCheck>());
+        CHECK(app.get<Monitor>().check() == static_cast<HealthCheck*>(&app.get<DiskStorage>()));
     }
     {
-        auto app = keel::compose<Monitor, MemoryStorage>();  // provides Storage, not HealthCheck
-        CHECK(app.getComponent<Monitor>().check() == nullptr);
+        App<Monitor, MemoryStorage> app;  // provides Storage, not HealthCheck
+        CHECK(app.get<Monitor>().check() == nullptr);
     }
 }
 
 TEST(after_all_of_an_interface_follows_every_provider) {
     events.clear();
-    {
-        auto app = keel::compose<Backup, MemoryStorage, DiskStorage>();
-    }
+    { App<Backup, MemoryStorage, DiskStorage> app; }
     // Backup is constructed after both providers, and destroyed before them.
     CHECK((events == std::vector<std::string>{"init MemoryStorage", "init DiskStorage", "init Backup",
                                               "deinit Backup", "deinit DiskStorage"}));
 }
 
 TEST(several_providers_are_fine_when_nothing_needs_just_one) {
-    auto app = keel::compose<MemoryStorage, DiskStorage>();
-    CHECK(app.getComponent<MemoryStorage>().describe() == "memory");
-    CHECK(app.getComponent<DiskStorage>().describe() == "disk");
+    App<MemoryStorage, DiskStorage> app;
+    CHECK(app.get<MemoryStorage>().describe() == "memory");
+    CHECK(app.get<DiskStorage>().describe() == "disk");
 }
 
-TEST(a_lookup_through_an_interface_works_while_started_and_after_stop) {
-    auto app = keel::compose<Service, DiskStorage>();
-    const Service& service = app.getComponent<Service>();
-    CHECK(service.describeNow() == "disk");
-    app.start();
-    CHECK(service.describeNow() == "disk");
-    app.stop();
-    CHECK(service.describeNow() == "disk");
+TEST(a_test_hands_a_fake_for_an_interface) {
+    struct FakeStorage : Storage {
+        std::string describe() const override { return "fake"; }
+    } fake;
+    events.clear();
+    Service service({fake});
+    CHECK(service.storage() == &fake);
+    CHECK(events.back() == "init Service, using fake");
 }
 
 // ---------------------------------------------------------------------------
@@ -151,26 +163,27 @@ struct Shell {
     int banner() const { return 7; }  // not virtual: inherited by the provider
 };
 
-class Terminal : public keel::Component<>, public keel::Provides<Shell>, public Shell {
+class Terminal : public Shell {
 public:
+    using provides = keel::implements<Shell>;
     int serve() override { return 42; }
 };
 
 }  // namespace
 
 TEST(run_calls_an_interface_member_on_its_provider) {
-    auto app = keel::compose<Terminal>();
+    App<Terminal> app;
     CHECK(app.run(&Shell::serve) == 42);
 }
 
 TEST(run_calls_an_inherited_member_on_the_provider) {
-    // &Terminal::banner is `int (Shell::*)() const`: found through Provides<Shell>.
-    auto app = keel::compose<Terminal>();
+    // &Terminal::banner is `int (Shell::*)() const`: found through implements<Shell>.
+    App<Terminal> app;
     CHECK(app.run(&Terminal::banner) == 7);
 }
 
 TEST(keel_run_calls_an_interface_member) {
-    CHECK(keel::run<keel::App<Terminal>>(&Shell::serve) == 42);
+    CHECK(keel::run<App<Terminal>>(&Shell::serve) == 42);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,8 +191,10 @@ TEST(keel_run_calls_an_interface_member) {
 
 namespace {
 
-class Clock : public keel::Component<>, public keel::Provides<Clock> {
+class Clock {
 public:
+    using provides = keel::implements<Clock>;
+    virtual ~Clock() = default;
     virtual int now() const { return 1000; }
 };
 
@@ -188,33 +203,34 @@ public:
     int now() const override { return 1; }
 };
 
-class Scheduler : public keel::Component<Clock, keel::Optional<HealthCheck>> {
+class Scheduler {
 public:
+    using dependencies = keel::uses<Clock, keel::optional<HealthCheck>>;
+    explicit Scheduler(dependencies d) : clock_(d.get<Clock>()) {}
     int now() const { return clock_.now(); }
 
 private:
-    const Clock& clock_ = getComponent<Clock>();
+    const Clock& clock_;
 };
 
 }  // namespace
 
 TEST(a_component_that_provides_itself_can_be_replaced_by_a_subclass) {
     {
-        auto app = keel::compose<Scheduler, Clock>();
-        CHECK(app.getComponent<Scheduler>().now() == 1000);
-        CHECK(&app.getComponent<Clock>() == &app.getComponent<Clock>());
+        App<Scheduler, Clock> app;
+        CHECK(app.get<Scheduler>().now() == 1000);
     }
     {
-        auto app = keel::compose<Scheduler, FakeClock>();
-        CHECK(app.getComponent<Scheduler>().now() == 1);
-        CHECK(&app.getComponent<Clock>() == &app.getComponent<FakeClock>());
+        App<Scheduler, FakeClock> app;
+        CHECK(app.get<Scheduler>().now() == 1);
+        CHECK(&app.get<Clock>() == &app.get<FakeClock>());
     }
 }
 
 // ---------------------------------------------------------------------------
 // A larger app: 150 components with up to 5 dependencies each, listed backwards. Part<0>
-// provides an interface that every other part orders after, and every part provides
-// another one, which Census lists with keel::All.
+// provides an interface that every other part orders after, and every part provides another
+// one, which Census lists with keel::all.
 
 namespace {
 
@@ -232,60 +248,58 @@ constexpr int appSize = 150;
 template <int N>
 class Part;
 
-// Part<N> uses Part<N-1> ... Part<N-4>, plus After<Node>.
+// Part<N> uses Part<N-1> ... Part<N-4>, and comes after Node.
 template <int N>
-struct PartBase {
-    using type = keel::Component<Part<N - 1>, Part<N - 2>, Part<N - 3>, keel::Optional<Part<N - 4>>,
-                                 keel::After<Node>>;
+struct PartDependencies {
+    using type = keel::uses<Part<N - 1>, Part<N - 2>, Part<N - 3>, keel::optional<Part<N - 4>>>;
 };
 template <>
-struct PartBase<0> {
-    using type = keel::Component<>;
+struct PartDependencies<0> {
+    using type = keel::uses<>;
 };
 template <>
-struct PartBase<1> {
-    using type = keel::Component<Part<0>, keel::After<Node>>;
+struct PartDependencies<1> {
+    using type = keel::uses<Part<0>>;
 };
 template <>
-struct PartBase<2> {
-    using type = keel::Component<Part<1>, Part<0>, keel::After<Node>>;
+struct PartDependencies<2> {
+    using type = keel::uses<Part<1>, Part<0>>;
 };
 template <>
-struct PartBase<3> {
-    using type = keel::Component<Part<2>, Part<1>, Part<0>, keel::After<Node>>;
+struct PartDependencies<3> {
+    using type = keel::uses<Part<2>, Part<1>, Part<0>>;
 };
 
-// Part<0> alone provides Node.
 template <int N>
-struct NodeProvider {};
-template <>
-struct NodeProvider<0> : keel::Provides<Node> {};
-
-template <int N>
-class Part : public PartBase<N>::type, public NodeProvider<N>, public keel::Provides<Counted>, public Node,
-             public Counted {
+class Part : public Node, public Counted {
 public:
+    using dependencies = typename PartDependencies<N>::type;
+    using ordering = std::conditional_t<N == 0, keel::after<>, keel::after<Node>>;
+    using provides = std::conditional_t<N == 0, keel::implements<Node, Counted>, keel::implements<Counted>>;
+    explicit Part(dependencies) {}
     int number() const override { return N; }
 };
 
-class Census : public keel::Component<keel::All<Counted>> {
+class Census {
 public:
+    using dependencies = keel::uses<keel::all<Counted>>;
+    explicit Census(dependencies d) : parts_(d.all<Counted>()) {}
     std::vector<int> numbers() const {
         std::vector<int> out;
-        for (const Counted* part : getAll<Counted>()) out.push_back(part->number());
+        for (const Counted* part : parts_) out.push_back(part->number());
         return out;
     }
+
+private:
+    std::span<Counted* const> parts_;
 };
 
 template <std::size_t... Is>
-auto reversedParts(std::index_sequence<Is...>) -> keel::App<Census, Part<appSize - 1 - static_cast<int>(Is)>...>;
-using LargeApp = decltype(reversedParts(std::make_index_sequence<appSize>{}));
-
-template <class App>
-inline constexpr bool validApp = false;
-template <class... Cs>
-inline constexpr bool validApp<keel::App<Cs...>> = keel::isValid<Cs...>;
-static_assert(validApp<LargeApp>);
+auto reversedParts(std::index_sequence<Is...>)
+    -> keel::composition<Census, Part<appSize - 1 - static_cast<int>(Is)>...>;
+using LargeParts = decltype(reversedParts(std::make_index_sequence<appSize>{}));
+using LargeApp = keel::app<LargeParts>;
+static_assert(keel::is_valid<LargeParts>);
 
 }  // namespace
 
@@ -294,17 +308,18 @@ TEST(a_large_app_composes) {
     // Every part, in dependency order: Part<N> comes after Part<N-1>.
     std::vector<int> expected;
     for (int n = 0; n < appSize; ++n) expected.push_back(n);
-    CHECK(app.getComponent<Census>().numbers() == expected);
+    CHECK(app.get<Census>().numbers() == expected);
     CHECK(app.timings().size() == appSize + 1);  // the constructor of each component
 }
 
 TEST(a_large_app_draws_its_graph) {
     LargeApp app;
-    const std::string dot = app.toDot();
+    const std::string dot = app.to_dot();
     std::size_t edges = 0;
     for (std::size_t at = dot.find(" -> "); at != std::string::npos; at = dot.find(" -> ", at + 1)) ++edges;
-    // Part<N> for N >= 4: three required, one optional, After<Node>; Part<1..3>: 2, 3
-    // and 4; Census: one per part.
+    // Part<N> for N >= 4: three required, one optional, after<Node>; Part<1..3>: 2, 3 and 4;
+    // Census: one per part.
     CHECK(edges == (appSize - 4) * 5 + 2 + 3 + 4 + appSize);
-    CHECK(LargeApp::initOrder().size() == appSize + 1);
+    CHECK(LargeApp::init_order().size() == appSize + 1);
+    CHECK(LargeParts::result().edges.size() == edges);
 }

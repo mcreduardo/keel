@@ -1,12 +1,14 @@
-// Must not compile: keel::After<keel::Optional<Metrics>> could never match a component.
+// Must not compile: keel::after<keel::optional<Metrics>> could never match a component.
 #include <keel.hpp>
 
-class Metrics : public keel::Component<> {};
+struct Metrics {};
+struct Server {
+    using ordering = keel::after<keel::optional<Metrics>>;
+};
 
-class Server : public keel::Component<keel::After<keel::Optional<Metrics>>> {};
-
-static_assert(!keel::isValid<Metrics, Server>, "isValid disagrees with compose");
+using Parts = keel::composition<Metrics, Server>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Metrics, Server>();
+    keel::app<Parts> app;
 }

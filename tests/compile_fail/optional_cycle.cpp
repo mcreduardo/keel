@@ -1,13 +1,20 @@
 // Must not compile: a composed optional dependency orders like a required one, so
-// Cache -> Optional<Store> -> Cache is a cycle.
+// Cache -> optional<Store> -> Cache is a cycle.
 #include <keel.hpp>
 
-class Cache;
-class Store : public keel::Component<Cache> {};
-class Cache : public keel::Component<keel::Optional<Store>> {};
+struct Cache;
+struct Store {
+    using dependencies = keel::uses<Cache>;
+    explicit Store(dependencies) {}
+};
+struct Cache {
+    using dependencies = keel::uses<keel::optional<Store>>;
+    explicit Cache(dependencies) {}
+};
 
-static_assert(!keel::isValid<Store, Cache>, "isValid disagrees with compose");
+using Parts = keel::composition<Store, Cache>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Store, Cache>();
+    keel::app<Parts> app;
 }

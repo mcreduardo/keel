@@ -5,16 +5,25 @@
 struct Cache {
     virtual ~Cache() = default;
 };
-
-class Repository : public keel::Component<Cache> {};
-class RedisCache : public keel::Component<>, public keel::Provides<Cache>, public Cache {};
-class MemoryCache : public keel::Component<Repository>, public keel::Provides<Cache>, public Cache {};
-struct CacheChoice : keel::Choice<RedisCache, MemoryCache> {
-    static Pick choose() { return pick<RedisCache>(); }
+struct Repository {
+    using dependencies = keel::uses<Cache>;
+    explicit Repository(dependencies) {}
+};
+struct RedisCache : Cache {
+    using provides = keel::implements<Cache>;
+};
+struct MemoryCache : Cache {
+    using dependencies = keel::uses<Repository>;
+    using provides = keel::implements<Cache>;
+    explicit MemoryCache(dependencies) {}
+};
+struct CacheChoice : keel::choice<RedisCache, MemoryCache> {
+    static selection choose() { return select<RedisCache>(); }
 };
 
-static_assert(!keel::isValid<Repository, CacheChoice>, "isValid disagrees with compose");
+using Parts = keel::composition<Repository, CacheChoice>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Repository, CacheChoice>();
+    keel::app<Parts> app;
 }

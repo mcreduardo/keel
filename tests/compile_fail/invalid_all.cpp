@@ -1,16 +1,20 @@
-// Must not compile: keel::All<const Plugin> could never match a provider.
+// Must not compile: keel::all<const Plugin> could never match a provider.
 #include <keel.hpp>
 
 struct Plugin {
     virtual ~Plugin() = default;
 };
+struct Spellcheck : Plugin {
+    using provides = keel::implements<Plugin>;
+};
+struct PluginMenu {
+    using dependencies = keel::uses<keel::all<const Plugin>>;
+    explicit PluginMenu(dependencies) {}
+};
 
-class Spellcheck : public keel::Component<>, public keel::Provides<Plugin>, public Plugin {};
-
-class PluginMenu : public keel::Component<keel::All<const Plugin>> {};
-
-static_assert(!keel::isValid<PluginMenu, Spellcheck>, "isValid disagrees with compose");
+using Parts = keel::composition<PluginMenu, Spellcheck>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<PluginMenu, Spellcheck>();
+    keel::app<Parts> app;
 }

@@ -1,17 +1,18 @@
-// Must not compile: choose() reads Logger, which isn't in keel::Boot<...>: the choices are
+// Must not compile: choose() reads Logger, which isn't in keel::boot<...>: the choices are
 // made before anything outside it is built.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Logger : public keel::Component<> {};
-class Fast : public keel::Component<> {};
-class Small : public keel::Component<> {};
-struct Mode : keel::Choice<Fast, Small> {
-    static Pick choose(const Config&, const Logger&) { return pick<Fast>(); }
+struct Config {};
+struct Logger {};
+struct Fast {};
+struct Small {};
+struct Mode : keel::choice<Fast, Small> {
+    static selection choose(const Config&, const Logger&) { return select<Fast>(); }
 };
 
-static_assert(!keel::isValid<keel::Boot<Config>, Logger, Mode>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Logger, Mode>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Logger, Mode>();
+    keel::app<Parts> app;
 }

@@ -10,71 +10,67 @@ namespace {
 
 std::vector<std::string> events;
 
-class Config : public keel::Component<> {
+class Config {
 public:
     Config() { events.push_back("init Config"); }
-    explicit Config(std::string name) : name_(std::move(name)) { events.push_back("init Config"); }
-    ~Config() override { events.push_back("deinit Config"); }
+    ~Config() { events.push_back("deinit Config"); }
     const std::string& name() const { return name_; }
 
 private:
     std::string name_ = "default";
 };
 
-class Logger : public keel::Component<Config> {
+class Logger {
 public:
-    Logger() : prefix_("[" + getComponent<Config>().name() + "]") { events.push_back("init Logger"); }
-    ~Logger() override { events.push_back("deinit Logger"); }
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies d) : prefix_("[" + d.get<Config>().name() + "]") { events.push_back("init Logger"); }
+    ~Logger() { events.push_back("deinit Logger"); }
     const std::string& prefix() const { return prefix_; }
 
 private:
     std::string prefix_;
 };
 
-class Server : public keel::Component<Config, Logger> {
+class Server {
 public:
-    Server() { events.push_back("init Server"); }
-    ~Server() override { events.push_back("deinit Server"); }
+    using dependencies = keel::uses<Config, Logger>;
+    explicit Server(dependencies d) : logger_(d.get<Logger>()) { events.push_back("init Server"); }
+    ~Server() { events.push_back("deinit Server"); }
     const Logger* logger() const { return &logger_; }
 
 private:
-    const Logger& logger_ = getComponent<Logger>();
+    const Logger& logger_;
 };
 
 struct BrokenDevice {};
 
-class Device : public keel::Component<Logger> {
+class Device {
 public:
-    Device() { throw BrokenDevice{}; }
-    ~Device() override { events.push_back("deinit Device"); }
+    using dependencies = keel::uses<Logger>;
+    explicit Device(dependencies) { throw BrokenDevice{}; }
+    ~Device() { events.push_back("deinit Device"); }
 };
 
 }  // namespace
 
 TEST(construction_runs_in_dependency_order_and_destruction_in_reverse) {
     events.clear();
-    { auto app = keel::compose<Config, Logger, Server>(); }
+    { keel::app<keel::composition<Config, Logger, Server>> app; }
     CHECK((events == std::vector<std::string>{"init Config", "init Logger", "init Server", "deinit Server",
                                               "deinit Logger", "deinit Config"}));
 }
 
-TEST(dependencies_are_reachable_from_the_constructor) {
-    events.clear();
-    auto app = keel::compose<Config, Logger, Server>(std::string("telemetryd"));
-    CHECK(app.getComponent<Server>().logger() == &app.getComponent<Logger>());
-    CHECK(app.getComponent<Logger>().prefix() == "[telemetryd]");
-}
-
-TEST(arguments_go_to_the_components_that_take_them) {
-    auto app = keel::compose<Config, Logger>(std::string("edge"));
-    CHECK(app.getComponent<Config>().name() == "edge");  // Logger was default-constructed
+TEST(dependencies_are_handed_to_the_constructor) {
+    keel::app<keel::composition<Config, Logger, Server>> app;
+    CHECK(app.get<Server>().logger() == &app.get<Logger>());
+    CHECK(app.get<Logger>().prefix() == "[default]");
 }
 
 TEST(a_throwing_constructor_destroys_the_constructed_ones_and_rethrows_unchanged) {
     events.clear();
     bool caught = false;
     try {
-        auto app = keel::compose<Config, Logger, Device, Server>();
+        keel::app<keel::composition<Config, Logger, Device, Server>> app;
     } catch (const BrokenDevice&) {
         caught = true;
     }
@@ -85,17 +81,17 @@ TEST(a_throwing_constructor_destroys_the_constructed_ones_and_rethrows_unchanged
 
 TEST(the_order_comes_from_the_dependencies_not_the_list) {
     events.clear();
-    { auto app = keel::compose<Server, Logger, Config>(); }  // backwards
+    { keel::app<keel::composition<Server, Logger, Config>> app; }  // backwards
     CHECK((events == std::vector<std::string>{"init Config", "init Logger", "init Server", "deinit Server",
                                               "deinit Logger", "deinit Config"}));
 }
 
 namespace {
-class Metrics : public keel::Component<> {
+class Metrics {
 public:
     Metrics() { events.push_back("init Metrics"); }
 };
-class Tracing : public keel::Component<> {
+class Tracing {
 public:
     Tracing() { events.push_back("init Tracing"); }
 };
@@ -103,7 +99,7 @@ public:
 
 TEST(independent_components_keep_the_list_order) {
     events.clear();
-    auto app = keel::compose<Tracing, Server, Metrics, Logger, Config>();
+    keel::app<keel::composition<Tracing, Server, Metrics, Logger, Config>> app;
     CHECK((events == std::vector<std::string>{"init Tracing", "init Metrics", "init Config", "init Logger",
                                               "init Server"}));
 }
@@ -115,21 +111,41 @@ struct Tracked {
     ~Tracked() { constructed.push_back(std::string("-") + name_); }
     const char* name_;
 };
-class First : public keel::Component<> {
+class First {
     Tracked tracked_{"First"};
 };
-class Second : public keel::Component<First> {
+class Second {
+public:
+    using dependencies = keel::uses<First>;
+    explicit Second(dependencies) {}
+
+private:
     Tracked tracked_{"Second"};
 };
 }  // namespace
 
 TEST(construction_follows_the_dependencies_and_destruction_reverses_it) {
     constructed.clear();
-    { auto app = keel::compose<Second, First>(); }
+    { keel::app<keel::composition<Second, First>> app; }
     CHECK((constructed == std::vector<std::string>{"+First", "+Second", "-Second", "-First"}));
 }
 
-TEST(components_know_their_names) {
-    auto app = keel::compose<Config, Logger>();
-    CHECK(app.getComponent<Logger>().componentName().find("Logger") != std::string_view::npos);
+TEST(the_app_finds_a_component_or_returns_nullptr) {
+    keel::app<keel::composition<Config, Logger>> app;
+    CHECK(app.find<Logger>() == &app.get<Logger>());
+    CHECK(app.find<Config>() == &app.get<Config>());
+}
+
+TEST(a_component_is_constructed_without_an_app_from_its_dependencies) {
+    events.clear();
+    Config config;
+    Logger logger({config});
+    Server server({config, logger});
+    CHECK(server.logger() == &logger);
+    CHECK(logger.prefix() == "[default]");
+}
+
+TEST(names_are_the_compilers) {
+    CHECK(keel::type_name<Logger>().find("Logger") != std::string_view::npos);
+    CHECK((keel::app<keel::composition<Config, Logger>>::init_order()[1] == keel::type_name<Logger>()));
 }

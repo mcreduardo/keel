@@ -15,66 +15,82 @@ struct Shell {
     virtual int serve() = 0;
 };
 
-class Config : public keel::Component<> {
-public:
-    Config() { events.push_back("init Config"); }
-    explicit Config(int port) : port(port) { events.push_back("init Config"); }
-    int port = 80;
+struct Port {
+    int number = 80;
 };
 
-class Logger : public keel::Component<Config> {
+class Config {
 public:
-    Logger() { events.push_back("init Logger"); }
+    using dependencies = keel::uses<Port>;
+    explicit Config(dependencies d) : port(d.get<Port>().number) { events.push_back("init Config"); }
+    int port;
 };
 
-class Router : public keel::Component<Logger> {
+class Logger {
 public:
-    Router() { events.push_back("init Router"); }
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies) { events.push_back("init Logger"); }
 };
 
-class HttpServer : public keel::Component<Config, Router>, public keel::Provides<Shell>, public Shell {
+class Router {
 public:
-    HttpServer() { events.push_back("init HttpServer"); }
+    using dependencies = keel::uses<Logger>;
+    explicit Router(dependencies) { events.push_back("init Router"); }
+};
+
+class HttpServer : public Shell {
+public:
+    using dependencies = keel::uses<Config, Router>;
+    using provides = keel::implements<Shell>;
+    explicit HttpServer(dependencies d) : config_(d.get<Config>()) { events.push_back("init HttpServer"); }
     int serve() override {
         events.push_back("serve");
-        return getComponent<Config>().port;
+        return config_.port;
     }
+
+private:
+    const Config& config_;
 };
 
-class Metrics : public keel::Component<Logger> {
+class Metrics {
 public:
-    Metrics() { events.push_back("init Metrics"); }
+    using dependencies = keel::uses<Logger>;
+    explicit Metrics(dependencies) { events.push_back("init Metrics"); }
 };
 
 // Listed against the dependency order on purpose: the order comes from the dependencies.
-using Core = keel::Bundle<Logger, Config>;
-using Http = keel::Bundle<HttpServer, Router>;
-using Everything = keel::Bundle<Http, Core>;  // bundles nest
-using Nothing = keel::Bundle<>;
+using Core = keel::bundle<Logger, Config>;
+using Http = keel::bundle<HttpServer, Router>;
+using Everything = keel::bundle<Http, Core>;  // bundles nest
+using Nothing = keel::bundle<>;
 
-using WebApp = keel::App<Http, Core>;
+template <class... Entries>
+using App = keel::app<keel::composition<keel::external<Port>, Entries...>>;
+using WebApp = App<Http, Core>;
 
 }  // namespace
 
 TEST(a_bundle_stands_for_its_components) {
     events.clear();
-    auto app = keel::compose<Http, Core>();
+    Port port;
+    WebApp app(port);
     CHECK(events == (std::vector<std::string>{"init Config", "init Logger", "init Router", "init HttpServer"}));
 }
 
 TEST(bundles_nest_and_mix_with_components) {
     events.clear();
-    auto app = keel::compose<Metrics, Everything, Nothing>();
+    Port port;
+    App<Metrics, Everything, Nothing> app(port);
     CHECK(events == (std::vector<std::string>{"init Config", "init Logger", "init Metrics", "init Router",
                                               "init HttpServer"}));
 }
 
 namespace {
-class First : public keel::Component<> {
+class First {
 public:
     First() { events.push_back("init First"); }
 };
-class Second : public keel::Component<> {
+class Second {
 public:
     Second() { events.push_back("init Second"); }
 };
@@ -83,62 +99,56 @@ public:
 TEST(a_bundle_is_expanded_in_place) {
     // First and Second don't depend on each other, so they keep the written order.
     events.clear();
-    {
-        auto app = keel::compose<keel::Bundle<First, Second>>();
-    }
+    { keel::app<keel::composition<keel::bundle<First, Second>>> app; }
     CHECK(events == (std::vector<std::string>{"init First", "init Second"}));
     events.clear();
-    {
-        auto app = keel::compose<Second, keel::Bundle<keel::Bundle<First>>>();
-    }
+    { keel::app<keel::composition<Second, keel::bundle<keel::bundle<First>>>> app; }
     CHECK(events == (std::vector<std::string>{"init Second", "init First"}));
 }
 
 TEST(a_bundle_gives_the_same_order_as_its_components) {
+    Port port;
     events.clear();
-    {
-        auto app = keel::compose<HttpServer, Router, Logger, Config>();
-    }
+    { App<HttpServer, Router, Logger, Config> app(port); }
     const std::vector<std::string> flat = events;
     events.clear();
-    {
-        auto app = keel::compose<Everything>();
-    }
+    { App<Everything> app(port); }
     CHECK(events == flat);
 }
 
 TEST(an_app_of_bundles_gets_components_and_interfaces) {
-    WebApp app(8080);  // arguments reach the components inside bundles
-    CHECK(app.getComponent<Config>().port == 8080);
-    CHECK(&app.getComponent<Shell>() == static_cast<Shell*>(&app.getComponent<HttpServer>()));
+    Port port{8080};
+    WebApp app(port);
+    CHECK(app.get<Config>().port == 8080);
+    CHECK(&app.get<Shell>() == static_cast<Shell*>(&app.get<HttpServer>()));
 }
 
 TEST(an_app_of_bundles_runs) {
     events.clear();
-    WebApp app;
+    Port port;
+    WebApp app(port);
     CHECK(app.run(&HttpServer::serve) == 80);
     CHECK(events.back() == "serve");
 
-    WebApp second;
+    WebApp second(port);
     CHECK(second.run(&Shell::serve) == 80);
 
-    WebApp third;
-    CHECK(third.run([](WebApp& running) { return running.getComponent<Config>().port; }) == 80);
+    WebApp third(port);
+    CHECK(third.run([](WebApp& running) { return running.get<Config>().port; }) == 80);
 
-    CHECK(keel::run<WebApp>(&HttpServer::serve, 9090) == 9090);
-    CHECK(keel::run<keel::App<Everything>>([] { return 7; }) == 7);
-}
-
-TEST(compose_returns_the_app_of_its_arguments) {
-    CHECK((std::is_same_v<decltype(keel::compose<Http, Core>()), WebApp>));
+    Port other{9090};
+    CHECK(keel::run<WebApp>(&HttpServer::serve, other) == 9090);
+    CHECK(keel::run<App<Everything>>([] { return 7; }, port) == 7);
 }
 
 // A component in two bundles is listed twice (DuplicateComponent<Logger>), and a bundle
 // reached twice is DuplicateBundle<Core>.
-static_assert(keel::isValid<Core, Http>);
-static_assert(keel::isValid<Everything>);
-static_assert(keel::isValid<Everything, Nothing, Metrics>);
-static_assert(!keel::isValid<Everything, Core>);
-static_assert(!keel::isValid<Core, keel::Bundle<Logger>>);
-static_assert(!keel::isValid<Http>);  // Router needs Logger, HttpServer needs Config
-static_assert(!keel::isValid<Nothing>);
+template <class... Entries>
+inline constexpr bool valid = keel::is_valid<keel::composition<keel::external<Port>, Entries...>>;
+static_assert(valid<Core, Http>);
+static_assert(valid<Everything>);
+static_assert(valid<Everything, Nothing, Metrics>);
+static_assert(!valid<Everything, Core>);
+static_assert(!valid<Core, keel::bundle<Logger>>);
+static_assert(!valid<Http>);  // Router needs Logger, HttpServer needs Config
+static_assert(!keel::is_valid<keel::composition<Nothing>>);

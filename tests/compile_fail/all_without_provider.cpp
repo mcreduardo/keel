@@ -1,16 +1,18 @@
-// Must not compile: keel::All<HealthCheck> needs at least one provider, and none is composed.
+// Must not compile: keel::all<HealthCheck> needs at least one provider, and none is composed.
 #include <keel.hpp>
 
 struct HealthCheck {
     virtual ~HealthCheck() = default;
 };
+struct Database {};
+struct HealthEndpoint {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    explicit HealthEndpoint(dependencies) {}
+};
 
-class Database : public keel::Component<> {};
-
-class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {};
-
-static_assert(!keel::isValid<HealthEndpoint, Database>, "isValid disagrees with compose");
+using Parts = keel::composition<HealthEndpoint, Database>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<HealthEndpoint, Database>();
+    keel::app<Parts> app;
 }

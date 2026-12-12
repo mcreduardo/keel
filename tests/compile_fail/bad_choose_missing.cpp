@@ -1,12 +1,13 @@
-// Must not compile: Mode has no `static Pick choose(...)`.
+// Must not compile: Mode has no `static selection choose(...)`.
 #include <keel.hpp>
 
-class Fast : public keel::Component<> {};
-class Small : public keel::Component<> {};
-struct Mode : keel::Choice<Fast, Small> {};
+struct Fast {};
+struct Small {};
+struct Mode : keel::choice<Fast, Small> {};
 
-static_assert(!keel::isValid<Mode>, "isValid disagrees with compose");
+using Parts = keel::composition<Mode>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Mode>();
+    keel::app<Parts> app;
 }

@@ -5,17 +5,19 @@ struct Shell {
     virtual ~Shell() = default;
     virtual int serve() = 0;
 };
-
-class Terminal : public keel::Component<>, public keel::Provides<Shell>, public Shell {
+struct Terminal : Shell {
+    using provides = keel::implements<Shell>;
     int serve() override { return 0; }
 };
-class Console : public keel::Component<>, public keel::Provides<Shell>, public Shell {
+struct Console : Shell {
+    using provides = keel::implements<Shell>;
     int serve() override { return 0; }
 };
 
-static_assert(keel::isValid<Terminal, Console>, "isValid disagrees with compose");
+using Parts = keel::composition<Terminal, Console>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Terminal, Console>();
+    keel::app<Parts> app;
     return app.run(&Shell::serve);
 }

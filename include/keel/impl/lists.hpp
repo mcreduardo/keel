@@ -1,4 +1,4 @@
-// Reading the lists a user writes (Split, ExpandBundles), and keel::Provides and keel::Choice.
+// Reading the lists a user writes (Split, ExpandBundles), and keel::choice.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
@@ -13,25 +13,29 @@ namespace keel {
 
 namespace detail {
 
+// An entry of keel::after<...>, as one entry of a component's list.
+template <class T>
+struct After {};
+
 // How an entry uses the type it names.
 enum class Use { required, optional, ordering, all, optionalAll, orderingAll };
 
-// What an entry of a keel::Component<...> list names (`target`), and how (`use`).
+// What an entry of a component's list names (`target`), and how (`use`).
 template <class D, Use U = Use::required>
 struct Split {
     using target = D;
     static constexpr Use use = U;
 };
 template <class T>
-struct Split<Optional<T>> : Split<T, Use::optional> {};
+struct Split<optional<T>> : Split<T, Use::optional> {};
 template <class T>
 struct Split<After<T>> : Split<T, Use::ordering> {};
 template <class I>
-struct Split<All<I>> : Split<I, Use::all> {};
+struct Split<all<I>> : Split<I, Use::all> {};
 template <class I>
-struct Split<Optional<All<I>>> : Split<I, Use::optionalAll> {};
+struct Split<optional<all<I>>> : Split<I, Use::optionalAll> {};
 template <class I>
-struct Split<After<All<I>>> : Split<I, Use::orderingAll> {};
+struct Split<After<all<I>>> : Split<I, Use::orderingAll> {};
 
 template <class Entry, Use... uses>
 inline constexpr bool usedAs = ((Split<Entry>::use == uses) || ...);
@@ -46,15 +50,18 @@ struct TargetsOfImpl<TypeList<Entries...>, uses...> {
 template <class Entries, Use... uses>
 using TargetsOf = typename TargetsOfImpl<Entries, uses...>::type;
 
-// Optional, After, All, and the markers that are base classes.
+template <class T, template <class...> class K>
+inline constexpr bool isSpecializationOf = false;
+template <template <class...> class K, class... Ts>
+inline constexpr bool isSpecializationOf<K<Ts...>, K> = true;
+
+// keel's own vocabulary: never a component, never a dependency's target.
 template <class T>
-inline constexpr bool isMarker = Split<T>::use != Use::required;
-template <class I>
-inline constexpr bool isMarker<Provides<I>> = true;
-template <>
-inline constexpr bool isMarker<AsyncInit> = true;
-template <>
-inline constexpr bool isMarker<AsyncStart> = true;
+inline constexpr bool isMarker =
+    Split<T>::use != Use::required || isSpecializationOf<T, after> || isSpecializationOf<T, implements> ||
+    isSpecializationOf<T, stages> || isSpecializationOf<T, boot> || isSpecializationOf<T, external> ||
+    isSpecializationOf<T, own_thread> || std::is_same_v<T, none> || std::is_same_v<T, sequential> ||
+    std::is_same_v<T, parallel>;
 
 // A type an entry may name: a class, not cv-qualified, not a marker. Anything else would never match.
 template <class T>
@@ -64,7 +71,7 @@ inline constexpr bool couldBeComponent =
 template <class C>
 inline constexpr bool isBundle = false;
 template <class... Cs>
-inline constexpr bool isBundle<Bundle<Cs...>> = true;
+inline constexpr bool isBundle<bundle<Cs...>> = true;
 
 // An entry that names a type a component can be or provide; any other is InvalidDependency.
 template <class Entry>
@@ -74,27 +81,43 @@ template <class... Entries>
 using ValidTargets =
     Concat<std::conditional_t<validEntry<Entries>, TypeList<typename Split<Entries>::target>, TypeList<>>...>;
 
-// The class an entry is about, under its qualifiers and markers: keel::Optional<const T&> is T.
+template <class List>
+struct ValidTargetsOf;
+template <class... Entries>
+struct ValidTargetsOf<TypeList<Entries...>> {
+    using type = ValidTargets<Entries...>;
+};
+
+// The class an entry is about, under its qualifiers and markers: keel::optional<const T&> is T.
 template <class T>
 struct StrippedImpl {
     using type = T;
 };
 template <class T>
-struct StrippedImpl<Optional<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
+struct StrippedImpl<optional<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 struct StrippedImpl<After<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
-struct StrippedImpl<All<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
+struct StrippedImpl<all<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
-struct StrippedImpl<Provides<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
+struct StrippedImpl<implements<T>> : StrippedImpl<std::remove_cvref_t<T>> {};
 template <class T>
 using Stripped = typename StrippedImpl<std::remove_cvref_t<T>>::type;
 
-// T is what an invalid or duplicated entry is about: its accessors leave that one error alone.
+// An entry as the user wrote it: keel::after<X> for an ordering entry.
+template <class Entry>
+struct Shown {
+    using type = Entry;
+};
+template <class T>
+struct Shown<After<T>> {
+    using type = after<T>;
+};
+
+// An invalid entry about T: its accessors leave that one error alone.
 template <class T, class... Entries>
-inline constexpr bool listMistakeOn =
-    ((!validEntry<Entries> && std::is_same_v<Stripped<typename Split<Entries>::target>, Stripped<T>>) || ...) ||
-    (0 + ... + (validEntry<Entries> && std::is_same_v<typename Split<Entries>::target, T> ? 1 : 0)) > 1;
+inline constexpr bool invalidEntryOn =
+    ((!validEntry<Entries> && std::is_same_v<Stripped<typename Split<Entries>::target>, Stripped<T>>) || ...);
 
 // Of several invalid entries about one type, only the first is reported.
 template <class T, class Entries>
@@ -120,19 +143,19 @@ struct Expanded {
 // Left to right, in place: a bundle's components take its position.
 template <class Seen, class Repeated, class Out, class... Rest>
 struct Expand : Expanded<Out, Repeated> {};
-template <bool bundle, class Seen, class Repeated, class Out, class First, class... Rest>
+template <bool isB, class Seen, class Repeated, class Out, class First, class... Rest>
 struct ExpandFirst : Expand<Seen, Repeated, Append<Out, First>, Rest...> {};
 template <class Seen, class Repeated, class Out, class First, class... Rest>
 struct Expand<Seen, Repeated, Out, First, Rest...>
     : ExpandFirst<isBundle<First>, Seen, Repeated, Out, First, Rest...> {};
 template <class Seen, class Repeated, class Out, class... Inner, class... Rest>
-struct ExpandFirst<true, Seen, Repeated, Out, Bundle<Inner...>, Rest...>
+struct ExpandFirst<true, Seen, Repeated, Out, bundle<Inner...>, Rest...>
     : std::conditional_t<
-          contains<Bundle<Inner...>, Seen>,
+          contains<bundle<Inner...>, Seen>,
           Expand<Seen,
-                 std::conditional_t<contains<Bundle<Inner...>, Repeated>, Repeated, Append<Repeated, Bundle<Inner...>>>,
+                 std::conditional_t<contains<bundle<Inner...>, Repeated>, Repeated, Append<Repeated, bundle<Inner...>>>,
                  Out, Rest...>,
-          Expand<Append<Seen, Bundle<Inner...>>, Repeated, Out, Inner..., Rest...>> {};
+          Expand<Append<Seen, bundle<Inner...>>, Repeated, Out, Inner..., Rest...>> {};
 
 template <bool anyBundle, class... Cs>
 struct ExpandImpl {
@@ -145,51 +168,37 @@ struct ExpandImpl<true, Cs...> {
 template <class... Cs>
 using ExpandBundles = typename ExpandImpl<(isBundle<Cs> || ...), Cs...>::type;
 
-}  // namespace detail
-
-// Defined here, after couldBeComponent. I is checked in the constructor, not the class body:
-// a failed check there would make every later use of the component an error.
-template <class I>
-struct Provides {
-    constexpr Provides() noexcept {
-        static_assert(detail::couldBeComponent<I>,
-                      "keel: keel::Provides<I> needs an interface I that a dependency could name: a class type, "
-                      "not const or volatile, not a reference, and not a keel marker (keel::Optional, keel::All, "
-                      "...). Write keel::Provides<Storage>, not keel::Provides<const Storage>.");
-    }
-};
-
-namespace detail {
-// Lets keel know a type is a keel::Choice without knowing its options.
+// Lets keel know a type is a keel::choice without knowing its options.
 struct ChoiceMarker {};
 
 template <class T, class... Ts>
 inline constexpr std::size_t indexIn = [] {
-    constexpr bool same[] = {std::is_same_v<T, Ts>...};
+    constexpr bool same[] = {false, std::is_same_v<T, Ts>...};
     std::size_t i = 0;
-    while (i < sizeof...(Ts) && !same[i]) ++i;
+    while (i < sizeof...(Ts) && !same[i + 1]) ++i;
     return i;
 }();
+
 }  // namespace detail
 
 template <class... Options>
-struct Choice : detail::ChoiceMarker {
-    /// Which option choose() picked; made by pick<Option>().
-    class Pick {
+struct choice : detail::ChoiceMarker {
+    /// Which option choose() picked; made by select<Option>().
+    class selection {
     public:
         constexpr std::size_t index() const noexcept { return index_; }
 
     private:
-        friend struct Choice;
-        constexpr explicit Pick(std::size_t index) noexcept : index_(index) {}
+        friend struct choice;
+        constexpr explicit selection(std::size_t index) noexcept : index_(index) {}
         std::size_t index_;
     };
 
     template <class Option>
-    static constexpr Pick pick() noexcept {
+    static constexpr selection select() noexcept {
         static_assert((std::is_same_v<Option, Options> || ...),
-                      "keel: pick<Option>() needs one of this keel::Choice's options, as listed");
-        return Pick(detail::indexIn<Option, Options...>);
+                      "keel: select<Option>() needs one of this keel::choice's options, as listed");
+        return selection(detail::indexIn<Option, Options...>);
     }
 };
 

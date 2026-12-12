@@ -1,6 +1,6 @@
 // telemetryd: a small telemetry agent. It reads samples from a few (fake) devices,
-// aggregates them on a worker pool, and exports a summary. Seven components, each
-// declaring what it uses; main() only lists them.
+// aggregates them on a worker pool, and exports a summary. Six components and the command
+// line, each declaring what it uses; main() only lists them.
 //
 // Build: c++ -std=c++20 -I.. telemetryd.cpp -o telemetryd     (Linux: add -pthread)
 // Run:   ./telemetryd --rounds 3
@@ -12,9 +12,9 @@
 // Try it:
 //   - remove WorkerPool from the composition at the bottom: compile error,
 //     MissingDependency<Aggregator, WorkerPool>;
-//   - remove any entry from a component's keel::Component<...> list: compile error at the
-//     getComponent<T>() call that uses it (every component uses everything it lists);
-//   - call getComponent<DeviceManager>() inside Exporter: compile error, Exporter
+//   - remove any entry from a component's keel::uses<...>: compile error at the d.get<T>()
+//     call that uses it (every component uses everything it lists);
+//   - call d.get<DeviceManager>() in Exporter's constructor: compile error, Exporter
 //     doesn't list DeviceManager.
 #include "keel.hpp"
 
@@ -34,12 +34,13 @@
 #include <vector>
 
 // --- CliArgs: the parsed command line -----------------------------------------
-// A bad command line throws UsageError; main() reports it and exits with 2.
+// Owned by main() and passed to the app (keel::external). A bad command line throws
+// UsageError; main() reports it and exits with 2.
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-class CliArgs : public keel::Component<> {
+class CliArgs {
 public:
     CliArgs(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
@@ -69,15 +70,18 @@ private:
 };
 
 // --- Config: settings loaded from the file CliArgs points to ------------------
-class Config : public keel::Component<CliArgs> {
+class Config {
 public:
+    using dependencies = keel::uses<CliArgs>;
+    explicit Config(dependencies d) : path_(d.get<CliArgs>().configPath()) {}
+
     const std::string& path() const { return path_; }
     const std::vector<std::string>& devices() const { return devices_; }
     int workers() const { return workers_; }
     const std::string& endpoint() const { return endpoint_; }
 
 private:
-    std::string path_ = getComponent<CliArgs>().configPath();
+    std::string path_;
     // A real agent parses the file at path_. Fixed values here.
     std::vector<std::string> devices_ = {"imu0", "gps0", "baro0"};
     int workers_ = 2;
@@ -85,10 +89,11 @@ private:
 };
 
 // --- Logger -------------------------------------------------------------------
-class Logger : public keel::Component<Config> {
+class Logger {
 public:
-    Logger() { info("logger up, config " + getComponent<Config>().path()); }
-    ~Logger() override { info("logger down"); }
+    using dependencies = keel::uses<Config>;
+    explicit Logger(dependencies d) { info("logger up, config " + d.get<Config>().path()); }
+    ~Logger() { info("logger down"); }
 
     void info(const std::string& message) const {
         std::lock_guard lock(mutex_);
@@ -100,12 +105,13 @@ private:
 };
 
 // --- DeviceManager: open device handles (fake hardware) -----------------------
-class DeviceManager : public keel::Component<Config, Logger> {
+class DeviceManager {
 public:
-    DeviceManager() {
-        for (const auto& d : devices_) logger_.info("opened " + d);
+    using dependencies = keel::uses<Config, Logger>;
+    explicit DeviceManager(dependencies d) : logger_(d.get<Logger>()), devices_(d.get<Config>().devices()) {
+        for (const auto& name : devices_) logger_.info("opened " + name);
     }
-    ~DeviceManager() override {
+    ~DeviceManager() {
         for (const auto& d : devices_) logger_.info("closed " + d);  // the Logger is still up
     }
 
@@ -114,20 +120,21 @@ public:
     const std::string& name(std::size_t device) const { return devices_[device]; }
 
 private:
-    const Logger& logger_ = getComponent<Logger>();
-    std::vector<std::string> devices_ = getComponent<Config>().devices();
+    const Logger& logger_;
+    std::vector<std::string> devices_;
     std::atomic<int> reads_{0};
 };
 
 // --- WorkerPool: threads ------------------------------------------------------
-class WorkerPool : public keel::Component<Config, Logger> {
+class WorkerPool {
 public:
-    WorkerPool() {
-        const int n = getComponent<Config>().workers();
+    using dependencies = keel::uses<Config, Logger>;
+    explicit WorkerPool(dependencies d) : logger_(d.get<Logger>()) {
+        const int n = d.get<Config>().workers();
         for (int i = 0; i < n; ++i) threads_.emplace_back([this] { work(); });
         logger_.info("worker pool up, " + std::to_string(n) + " threads");
     }
-    ~WorkerPool() override {
+    ~WorkerPool() {
         {
             std::lock_guard lock(mutex_);
             done_ = true;
@@ -163,7 +170,7 @@ private:
         }
     }
 
-    const Logger& logger_ = getComponent<Logger>();
+    const Logger& logger_;
     std::vector<std::thread> threads_;
     std::queue<std::packaged_task<double()>> queue_;
     std::mutex mutex_;
@@ -172,9 +179,12 @@ private:
 };
 
 // --- Aggregator: business logic -----------------------------------------------
-class Aggregator : public keel::Component<DeviceManager, WorkerPool, Logger> {
+class Aggregator {
 public:
-    Aggregator() { getComponent<Logger>().info("aggregating " + std::to_string(devices_.count()) + " devices"); }
+    using dependencies = keel::uses<DeviceManager, WorkerPool, Logger>;
+    explicit Aggregator(dependencies d) : devices_(d.get<DeviceManager>()), pool_(d.get<WorkerPool>()) {
+        d.get<Logger>().info("aggregating " + std::to_string(devices_.count()) + " devices");
+    }
 
     // Reads every device on the worker pool and returns the mean of this round.
     double collect() {
@@ -190,14 +200,19 @@ public:
     int rounds() const { return rounds_; }
 
 private:
-    DeviceManager& devices_ = getComponent<DeviceManager>();
-    WorkerPool& pool_ = getComponent<WorkerPool>();
+    DeviceManager& devices_;
+    WorkerPool& pool_;
     int rounds_ = 0;
 };
 
 // --- Exporter: the top of the graph -------------------------------------------
-class Exporter : public keel::Component<Aggregator, Config, CliArgs, Logger> {
+class Exporter {
 public:
+    using dependencies = keel::uses<Aggregator, Config, CliArgs, Logger>;
+    explicit Exporter(dependencies d)
+        : aggregator_(d.get<Aggregator>()), logger_(d.get<Logger>()), endpoint_(d.get<Config>().endpoint()),
+          rounds_(d.get<CliArgs>().rounds()) {}
+
     int run() {
         for (int i = 0; i < rounds_; ++i) {
             const double mean = aggregator_.collect();
@@ -207,19 +222,21 @@ public:
     }
 
 private:
-    Aggregator& aggregator_ = getComponent<Aggregator>();
-    const Logger& logger_ = getComponent<Logger>();
-    std::string endpoint_ = getComponent<Config>().endpoint();
-    int rounds_ = getComponent<CliArgs>().rounds();
+    Aggregator& aggregator_;
+    const Logger& logger_;
+    std::string endpoint_;
+    int rounds_;
 };
 
 // --- The composition root -----------------------------------------------------
 // Every component of the application, in any order. keel checks the list at compile
-// time and derives the init order from the declared dependencies.
-using Telemetryd = keel::App<Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config, CliArgs>;
+// time and derives the construction order from the declared dependencies.
+using Telemetryd = keel::app<
+    keel::composition<keel::external<CliArgs>, Exporter, Aggregator, WorkerPool, DeviceManager, Logger, Config>>;
 
 int main(int argc, char** argv) try {
-    return keel::run<Telemetryd>(&Exporter::run, argc, argv);
+    CliArgs args(argc, argv);  // throws UsageError
+    return keel::run<Telemetryd>(&Exporter::run, args);
 } catch (const UsageError& e) {
     std::fprintf(stderr, "telemetryd: %s\nusage: telemetryd [--config <file>] [--rounds <n>]\n", e.what());
     return 2;

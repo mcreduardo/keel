@@ -2,6 +2,7 @@
 
 #include "check.hpp"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -18,79 +19,93 @@ struct Plugin {
     virtual ~Plugin() = default;
 };
 
-// HealthCheck is the second interface base, so a HealthCheck* to it differs from a pointer
-// to the component: getAll must return the subobjects.
+// HealthCheck is the second base, so a HealthCheck* to it differs from a pointer to the
+// component: all<I>() must hold the subobjects.
 struct Labelled {
     virtual ~Labelled() = default;
     int label = 0;
 };
 
-class Database : public keel::Component<>, public keel::Provides<HealthCheck>, public Labelled, public HealthCheck {
+class Database : public Labelled, public HealthCheck {
 public:
+    using provides = keel::implements<HealthCheck>;
     Database() { events.push_back("init Database"); }
     ~Database() override { events.push_back("deinit Database"); }
     std::string name() const override { return "database"; }
 };
 
-// Depends on Database, so it comes after it whatever the compose<...> order.
-class Cache : public keel::Component<Database>, public keel::Provides<HealthCheck>, public HealthCheck {
+// Depends on Database, so it comes after it whatever the composition's order.
+class Cache : public HealthCheck {
 public:
-    Cache() { events.push_back("init Cache"); }
+    using dependencies = keel::uses<Database>;
+    using provides = keel::implements<HealthCheck>;
+    explicit Cache(dependencies) { events.push_back("init Cache"); }
     ~Cache() override { events.push_back("deinit Cache"); }
     std::string name() const override { return "cache"; }
 };
 
-class Queue : public keel::Component<>, public keel::Provides<HealthCheck>, public HealthCheck {
+class Queue : public HealthCheck {
 public:
+    using provides = keel::implements<HealthCheck>;
     Queue() { events.push_back("init Queue"); }
     std::string name() const override { return "queue"; }
 };
 
-std::vector<std::string> namesOf(const std::vector<HealthCheck*>& checks) {
+std::vector<std::string> namesOf(std::span<HealthCheck* const> checks) {
     std::vector<std::string> names;
     for (const HealthCheck* check : checks) names.push_back(check->name());
     return names;
 }
 
-class HealthEndpoint : public keel::Component<keel::All<HealthCheck>> {
+class HealthEndpoint {
 public:
-    HealthEndpoint() { events.push_back("init HealthEndpoint"); }
-    ~HealthEndpoint() override {
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    explicit HealthEndpoint(dependencies d) : checks_(d.all<HealthCheck>()) { events.push_back("init HealthEndpoint"); }
+    ~HealthEndpoint() {
         // Still usable: the providers are destroyed after this component.
-        events.push_back("deinit HealthEndpoint, checks " + std::to_string(getAll<HealthCheck>().size()));
+        events.push_back("deinit HealthEndpoint, checks " + std::to_string(namesOf(checks_).size()));
     }
 
-    const std::vector<HealthCheck*>& checks() const { return checks_; }
-    std::vector<HealthCheck*> checksNow() const { return getAll<HealthCheck>(); }
+    std::span<HealthCheck* const> checks() const { return checks_; }
 
 private:
-    std::vector<HealthCheck*> checks_ = getAll<HealthCheck>();
+    std::span<HealthCheck* const> checks_;
 };
 
-class PluginMenu : public keel::Component<keel::Optional<keel::All<Plugin>>> {
+class PluginMenu {
 public:
+    using dependencies = keel::uses<keel::optional<keel::all<Plugin>>>;
+    explicit PluginMenu(dependencies d) : entries_(d.all<Plugin>().size()) {}
     std::size_t entries() const { return entries_; }
 
 private:
-    std::size_t entries_ = getAll<Plugin>().size();
+    std::size_t entries_;
 };
 
-class Spellcheck : public keel::Component<>, public keel::Provides<Plugin>, public Plugin {};
-class Formatter : public keel::Component<>, public keel::Provides<Plugin>, public Plugin {};
+class Spellcheck : public Plugin {
+public:
+    using provides = keel::implements<Plugin>;
+};
+class Formatter : public Plugin {
+public:
+    using provides = keel::implements<Plugin>;
+};
+
+template <class... Cs>
+using App = keel::app<keel::composition<Cs...>>;
 
 }  // namespace
 
-TEST(get_all_returns_every_provider_in_dependency_order) {
+TEST(all_holds_every_provider_in_construction_order) {
     // Listed: Cache before Database, but Cache depends on Database.
-    auto app = keel::compose<HealthEndpoint, Queue, Cache, Database>();
-    CHECK((namesOf(app.getComponent<HealthEndpoint>().checks()) == std::vector<std::string>{"queue", "database",
-                                                                                              "cache"}));
+    App<HealthEndpoint, Queue, Cache, Database> app;
+    CHECK((namesOf(app.get<HealthEndpoint>().checks()) == std::vector<std::string>{"queue", "database", "cache"}));
 }
 
-TEST(get_all_returns_the_interface_subobjects) {
-    auto app = keel::compose<HealthEndpoint, Database>();
-    const std::vector<HealthCheck*>& checks = app.getComponent<HealthEndpoint>().checks();
-    Database& database = app.getComponent<Database>();
+TEST(all_holds_the_interface_subobjects) {
+    App<HealthEndpoint, Database> app;
+    std::span<HealthCheck* const> checks = app.get<HealthEndpoint>().checks();
+    Database& database = app.get<Database>();
     CHECK(checks.size() == 1);
     CHECK(checks[0] == static_cast<HealthCheck*>(&database));
     CHECK(static_cast<void*>(checks[0]) != static_cast<void*>(&database));
@@ -98,55 +113,35 @@ TEST(get_all_returns_the_interface_subobjects) {
 
 TEST(every_provider_comes_before_the_component) {
     events.clear();
-    {
-        auto app = keel::compose<HealthEndpoint, Cache, Database>();
-    }
+    { App<HealthEndpoint, Cache, Database> app; }
     CHECK((events == std::vector<std::string>{"init Database", "init Cache", "init HealthEndpoint",
                                               "deinit HealthEndpoint, checks 2", "deinit Cache", "deinit Database"}));
 }
 
 TEST(an_optional_all_may_be_empty) {
     {
-        auto app = keel::compose<PluginMenu>();
-        CHECK(app.getComponent<PluginMenu>().entries() == 0);
+        App<PluginMenu> app;
+        CHECK(app.get<PluginMenu>().entries() == 0);
     }
     {
-        auto app = keel::compose<Formatter, PluginMenu, Spellcheck>();
-        CHECK(app.getComponent<PluginMenu>().entries() == 2);
+        App<Formatter, PluginMenu, Spellcheck> app;
+        CHECK(app.get<PluginMenu>().entries() == 2);
     }
 }
 
-TEST(get_all_works_once_constructed) {
-    auto app = keel::compose<HealthEndpoint, Queue>();
-    CHECK(app.getComponent<HealthEndpoint>().checksNow().size() == 1);
-}
-
-namespace {
-
-class EagerEndpoint : public keel::Component<keel::All<HealthCheck>> {
-public:
-    EagerEndpoint() {
-        try {
-            getAll<HealthCheck>();
-        } catch (const keel::Error& e) {
-            error = e.what();
-        }
-    }
-    std::string error;
-};
-
-}  // namespace
-
-TEST(get_all_from_a_component_an_app_did_not_construct_throws) {
-    auto app = keel::compose<EagerEndpoint, Queue>();
-    CHECK(app.getComponent<EagerEndpoint>().error.empty());
-    EagerEndpoint outside;
-    CHECK(outside.error.find("keel: getAll<") == 0);
-    CHECK(outside.error.find("an App didn't construct") != std::string::npos);
+TEST(a_test_hands_a_span_of_fakes) {
+    struct Fake : HealthCheck {
+        std::string name() const override { return "fake"; }
+    } fake;
+    HealthCheck* checks[] = {&fake, &fake};
+    HealthEndpoint endpoint({checks});
+    CHECK((namesOf(endpoint.checks()) == std::vector<std::string>{"fake", "fake"}));
+    PluginMenu menu({std::span<Plugin* const>{}});
+    CHECK(menu.entries() == 0);
 }
 
 // ---------------------------------------------------------------------------
-// An aggregator of HealthCheck provides another interface: listing All<HealthCheck> in a
+// An aggregator of HealthCheck provides another interface: listing all<HealthCheck> in a
 // provider of HealthCheck would be a cycle.
 
 namespace {
@@ -156,10 +151,11 @@ struct HealthReport {
     virtual std::string summary() const = 0;
 };
 
-class AllChecks : public keel::Component<keel::All<HealthCheck>>, public keel::Provides<HealthReport>,
-                  public HealthReport {
+class AllChecks : public HealthReport {
 public:
-    AllChecks() { events.push_back("init AllChecks"); }
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    using provides = keel::implements<HealthReport>;
+    explicit AllChecks(dependencies d) : names_(namesOf(d.all<HealthCheck>())) { events.push_back("init AllChecks"); }
     std::string summary() const override {
         std::string out = "all of";
         for (const std::string& n : names_) out += " " + n;
@@ -167,25 +163,27 @@ public:
     }
 
 private:
-    std::vector<std::string> names_ = namesOf(getAll<HealthCheck>());
+    std::vector<std::string> names_;
 };
 
 }  // namespace
 
 TEST(an_aggregator_providing_another_interface_gets_every_provider) {
     events.clear();
-    auto app = keel::compose<AllChecks, Queue, Database>();
+    App<AllChecks, Queue, Database> app;
     CHECK((events == std::vector<std::string>{"init Queue", "init Database", "init AllChecks"}));
-    CHECK(app.getComponent<HealthReport>().summary() == "all of queue database");
+    CHECK(app.get<HealthReport>().summary() == "all of queue database");
 }
 
 // ---------------------------------------------------------------------------
-// All<T> where T is a component: T itself and the subclasses that inherit its Provides<T>.
+// all<T> where T is a component: T itself and the subclasses that inherit its implements<T>.
 
 namespace {
 
-class Clock : public keel::Component<>, public keel::Provides<Clock> {
+class Clock {
 public:
+    using provides = keel::implements<Clock>;
+    virtual ~Clock() = default;
     virtual int now() const { return 1000; }
 };
 
@@ -194,60 +192,73 @@ public:
     int now() const override { return 1; }
 };
 
-class ClockSum : public keel::Component<keel::All<Clock>> {
+class ClockSum {
 public:
+    using dependencies = keel::uses<keel::all<Clock>>;
+    explicit ClockSum(dependencies d) : clocks_(d.all<Clock>()) {}
     int sum() const {
         int total = 0;
-        for (const Clock* clock : getAll<Clock>()) total += clock->now();
+        for (const Clock* clock : clocks_) total += clock->now();
         return total;
     }
+
+private:
+    std::span<Clock* const> clocks_;
 };
 
 }  // namespace
 
 TEST(all_of_a_component_includes_its_subclasses_that_provide_it) {
-    auto app = keel::compose<ClockSum, FakeClock, Clock>();
-    CHECK(app.getComponent<ClockSum>().sum() == 1001);
+    App<ClockSum, FakeClock, Clock> app;
+    CHECK(app.get<ClockSum>().sum() == 1001);
 }
 
 namespace {
 
-class PlainClock : public keel::Component<> {
+class PlainClock {
 public:
     int now() const { return 5; }
 };
 
-class PlainClockSum : public keel::Component<keel::All<PlainClock>> {
+class PlainClockSum {
 public:
-    std::vector<PlainClock*> clocks() const { return getAll<PlainClock>(); }
+    using dependencies = keel::uses<keel::all<PlainClock>>;
+    explicit PlainClockSum(dependencies d) : clocks_(d.all<PlainClock>()) {}
+    std::span<PlainClock* const> clocks() const { return clocks_; }
+
+private:
+    std::span<PlainClock* const> clocks_;
 };
 
 }  // namespace
 
-TEST(all_of_a_plain_component_returns_it) {
-    auto app = keel::compose<PlainClockSum, PlainClock>();
-    const std::vector<PlainClock*> clocks = app.getComponent<PlainClockSum>().clocks();
+TEST(all_of_a_plain_component_holds_it) {
+    App<PlainClockSum, PlainClock> app;
+    std::span<PlainClock* const> clocks = app.get<PlainClockSum>().clocks();
     CHECK(clocks.size() == 1);
-    CHECK(clocks[0] == &app.getComponent<PlainClock>());
+    CHECK(clocks[0] == &app.get<PlainClock>());
 }
 
 namespace {
 
-class Watchdog : public keel::Component<keel::All<HealthCheck>> {
-    void start() override {
-        events.push_back("start Watchdog, checks " + std::to_string(getAll<HealthCheck>().size()));
-    }
-    void stop() noexcept override {
-        events.push_back("stop Watchdog, checks " + std::to_string(getAll<HealthCheck>().size()));
-    }
+class Watchdog {
+public:
+    using dependencies = keel::uses<keel::all<HealthCheck>>;
+    using lifecycle = keel::stages<keel::start_stop>;
+    explicit Watchdog(dependencies d) : checks_(d.all<HealthCheck>()) {}
+    void start() { events.push_back("start Watchdog, checks " + std::to_string(checks_.size())); }
+    void stop() noexcept { events.push_back("stop Watchdog, checks " + std::to_string(checks_.size())); }
+
+private:
+    std::span<HealthCheck* const> checks_;
 };
 
 }  // namespace
 
-TEST(get_all_works_from_start_and_stop) {
+TEST(the_span_stays_valid_for_the_components_life) {
     events.clear();
     {
-        auto app = keel::compose<Watchdog, Queue, Database>();
+        App<Watchdog, Queue, Database> app;
         app.run([] {});
     }
     CHECK((events == std::vector<std::string>{"init Queue", "init Database", "start Watchdog, checks 2",

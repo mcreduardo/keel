@@ -1,4 +1,4 @@
-// The parts of an App<...> list (Layout): keel::Boot<...>, the main list, and each keel::Choice's options.
+// The parts of a composition (Layout): externals, keel::boot<...>, the main list, each keel::choice's options.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Eduardo Rocha
 #pragma once
@@ -20,7 +20,12 @@ namespace detail {
 template <class T>
 inline constexpr bool isBootEntry = false;
 template <class... Cs>
-inline constexpr bool isBootEntry<Boot<Cs...>> = true;
+inline constexpr bool isBootEntry<boot<Cs...>> = true;
+
+template <class T>
+inline constexpr bool isExternalEntry = false;
+template <class T>
+inline constexpr bool isExternalEntry<external<T>> = true;
 
 // False for an incomplete T.
 template <class T>
@@ -35,23 +40,24 @@ template <class T>
 inline constexpr bool isChoice = isChoiceImpl<T>();
 
 template <class... Options>
-TypeList<Options...> optionsOfImpl(const Choice<Options...>*);
+TypeList<Options...> optionsOfImpl(const choice<Options...>*);
 template <class Ch>
 using OptionsOf = decltype(optionsOfImpl(static_cast<const Ch*>(nullptr)));
 
-// An option's components: itself, a bundle's (in order), or none for keel::None. A choice or
-// keel::Boot<...> as an option has none: it is InvalidOption.
+// An option's components: itself, a bundle's (in order), or none for keel::none. A choice,
+// keel::boot<...> or keel::external<T> as an option has none: it is InvalidOption.
 template <class Option>
 struct MembersImpl {
-    using type = std::conditional_t<isChoice<Option> || isBootEntry<Option>, TypeList<>, TypeList<Option>>;
+    using type = std::conditional_t<isChoice<Option> || isBootEntry<Option> || isExternalEntry<Option>, TypeList<>,
+                                    TypeList<Option>>;
 };
 template <>
-struct MembersImpl<None> {
+struct MembersImpl<none> {
     using type = TypeList<>;
 };
 template <class... Cs>
-struct MembersImpl<Bundle<Cs...>> {
-    using type = typename ExpandBundles<Bundle<Cs...>>::components;
+struct MembersImpl<bundle<Cs...>> {
+    using type = typename ExpandBundles<bundle<Cs...>>::components;
 };
 template <class Option>
 using MembersOf = typename MembersImpl<Option>::type;
@@ -68,7 +74,7 @@ using AllMembersOf = typename AllMembersImpl<OptionsOf<Ch>>::type;
 template <class BootEntry>
 struct BootMembers;
 template <class... Cs>
-struct BootMembers<Boot<Cs...>> {
+struct BootMembers<boot<Cs...>> {
     using type = typename ExpandBundles<Cs...>::components;
 };
 template <class BootEntries>
@@ -114,23 +120,37 @@ inline constexpr std::size_t optionCount = 0;
 template <class... Options>
 inline constexpr std::size_t optionCount<TypeList<Options...>> = sizeof...(Options);
 
-// Where each component is: in keel::Boot<...>, in the main list, or in options of choices.
-template <class BootList, class MainList, class Choices>
+// Where each component is: external, in keel::boot<...>, in the main list, or in options of choices.
+// An external counts as boot: it exists before any choice is made.
+template <class Externals, class BootList, class MainList, class Choices>
 struct Placement;
-template <class... Bs, class... Ms, class... Chs>
-struct Placement<TypeList<Bs...>, TypeList<Ms...>, TypeList<Chs...>> {
+template <class... Xs, class... Bs, class... Ms, class... Chs>
+struct Placement<TypeList<Xs...>, TypeList<Bs...>, TypeList<Ms...>, TypeList<Chs...>> {
     using Choices = TypeList<Chs...>;
     static constexpr std::size_t choiceCount = sizeof...(Chs);
     using Masks = std::array<std::uint64_t, choiceCount>;
     static constexpr std::array<std::size_t, choiceCount> optionCounts{optionCount<OptionsOf<Chs>>...};
-    static_assert(((optionCount<OptionsOf<Chs>> <= 64) && ...), "keel: a keel::Choice has at most 64 options");
+    static_assert(((optionCount<OptionsOf<Chs>> <= 64) && ...), "keel: a keel::choice has at most 64 options");
 
     template <class C>
-    static constexpr bool boot = (std::is_same_v<C, Bs> || ...);
+    static constexpr bool external = (std::is_same_v<C, Xs> || ...);
+    template <class C>
+    static constexpr bool boot = external<C> || (std::is_same_v<C, Bs> || ...);
     template <class C>
     static constexpr bool always = boot<C> || (std::is_same_v<C, Ms> || ...);
     template <class C>
     static constexpr Masks masks{maskOf<C, OptionsOf<Chs>>...};
+};
+
+template <class... Entries>
+struct ExternalsImpl {
+    using type = TypeList<>;
+};
+template <class First, class... Rest>
+struct ExternalsImpl<First, Rest...> : ExternalsImpl<Rest...> {};
+template <class T, class... Rest>
+struct ExternalsImpl<external<T>, Rest...> {
+    using type = Concat<TypeList<T>, typename ExternalsImpl<Rest...>::type>;
 };
 
 template <class Entries>
@@ -139,13 +159,16 @@ template <class... Entries>
 struct Layout<TypeList<Entries...>> {
     using BootEntries = Concat<TypeList<>, std::conditional_t<isBootEntry<Entries>, TypeList<Entries>, TypeList<>>...>;
     using Choices = Concat<TypeList<>, std::conditional_t<isChoice<Entries>, TypeList<Entries>, TypeList<>>...>;
-    using Main = Concat<TypeList<>, std::conditional_t<!isBootEntry<Entries> && !isChoice<Entries>, TypeList<Entries>,
-                                                       TypeList<>>...>;
+    using Externals = typename ExternalsImpl<Entries...>::type;
+    using Main = Concat<TypeList<>, std::conditional_t<!isBootEntry<Entries> && !isChoice<Entries> &&
+                                                           !isExternalEntry<Entries>,
+                                                       TypeList<Entries>, TypeList<>>...>;
     using BootList = typename BootComponentsImpl<BootEntries>::type;
-    using Listed = Concat<BootList, Main>;
-    // Every component that may exist: keel::Boot<...>'s, the main list's, then each option member once.
+    using Listed = Concat<Externals, BootList, Main>;
+    // Every component that may exist: the externals, keel::boot<...>'s, the main list's, then each
+    // option member once.
     using Universe = AppendNew<Listed, typename ChoiceMembers<Choices>::type>;
-    using Places = Placement<BootList, Main, Choices>;
+    using Places = Placement<Externals, BootList, Main, Choices>;
 };
 
 }  // namespace detail

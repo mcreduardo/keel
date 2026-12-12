@@ -1,15 +1,16 @@
-// Must not compile: Mode's choose() returns bool, not Pick.
+// Must not compile: Mode's choose() returns bool, not selection.
 #include <keel.hpp>
 
-class Config : public keel::Component<> {};
-class Fast : public keel::Component<> {};
-class Small : public keel::Component<> {};
-struct Mode : keel::Choice<Fast, Small> {
+struct Config {};
+struct Fast {};
+struct Small {};
+struct Mode : keel::choice<Fast, Small> {
     static bool choose(const Config&) { return true; }
 };
 
-static_assert(!keel::isValid<keel::Boot<Config>, Mode>, "isValid disagrees with compose");
+using Parts = keel::composition<keel::boot<Config>, Mode>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<keel::Boot<Config>, Mode>();
+    keel::app<Parts> app;
 }

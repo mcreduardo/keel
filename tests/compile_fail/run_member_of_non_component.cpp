@@ -2,16 +2,17 @@
 // composed.
 #include <keel.hpp>
 
-class Logger : public keel::Component<> {};
-
-class Cli : public keel::Component<Logger> {
-public:
+struct Logger {};
+struct Cli {
+    using dependencies = keel::uses<Logger>;
+    explicit Cli(dependencies) {}
     int execute() { return 0; }
 };
 
-static_assert(keel::isValid<Logger>, "isValid disagrees with compose");
+using Parts = keel::composition<Logger>;
+static_assert(keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<Logger>();
+    keel::app<Parts> app;
     return app.run(&Cli::execute);
 }

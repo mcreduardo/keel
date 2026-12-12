@@ -1,14 +1,16 @@
-// Must not compile: keel::After<keel::All<const Plugin>> could never match.
+// Must not compile: keel::after<keel::all<const Plugin>> could never match.
 #include <keel.hpp>
 
 struct Plugin {
     virtual ~Plugin() = default;
 };
+struct PluginMenu {
+    using ordering = keel::after<keel::all<const Plugin>>;
+};
 
-class PluginMenu : public keel::Component<keel::After<keel::All<const Plugin>>> {};
-
-static_assert(!keel::isValid<PluginMenu>, "isValid disagrees with compose");
+using Parts = keel::composition<PluginMenu>;
+static_assert(!keel::is_valid<Parts>, "is_valid disagrees with keel::app");
 
 int main() {
-    auto app = keel::compose<PluginMenu>();
+    keel::app<Parts> app;
 }
