@@ -145,8 +145,8 @@ template <class Component, class Stage>
 struct CannotDoStage {
     static_assert(fixed<CannotDoStage>,
                   "keel: the Component in CannotDoStage<Component, Stage> takes part in Stage, and Stage::up(c) or "
-                  "Stage::down(c) doesn't compile for it (keel::start_stop needs `void start()` and "
-                  "`void stop() noexcept`)");
+                  "Stage::down(c) doesn't compile for it, or down isn't noexcept (keel::start_stop needs "
+                  "`void start()` and `void stop() noexcept`)");
 };
 
 template <class Component, class Stage>
@@ -228,8 +228,8 @@ struct BadChoose {
     static_assert(fixed<BadChoose>,
                   "keel: the Choice in BadChoose<Choice> needs one function `static selection choose(const T&...)`: "
                   "static, not a template, not overloaded, returning selection (made by select<Option>()), each "
-                  "parameter a reference to a component of keel::boot<...> or an external (or an interface one of "
-                  "them provides).");
+                  "parameter a const reference to a component of keel::boot<...> or an external (or an interface "
+                  "one of them provides).");
 };
 
 template <class Choice, class T>
@@ -292,6 +292,46 @@ struct OrderingInUses {
     static_assert(fixed<OrderingInUses>,
                   "keel: the Component in OrderingInUses<Component, Ordering> lists keel::after<...> in its "
                   "keel::uses<...>; ordering has its own declaration: `using ordering = keel::after<...>;`");
+};
+
+template <class Choice>
+struct MisplacedChoice {
+    static_assert(fixed<MisplacedChoice>,
+                  "keel: the Choice in MisplacedChoice<Choice> is a keel::choice in a place keel doesn't make "
+                  "choices: choices don't nest (no choice inside an option) and aren't boot components. List it "
+                  "in the composition (or in a keel::bundle<...> listed there), and derive from keel::choice "
+                  "publicly");
+};
+
+template <class Choice>
+struct EmptyChoice {
+    static_assert(fixed<EmptyChoice>,
+                  "keel: the Choice in EmptyChoice<Choice> has no options; list at least one (keel::none for "
+                  "nothing)");
+};
+
+template <class Choice>
+struct TooManyOptions {
+    static_assert(fixed<TooManyOptions>, "keel: the Choice in TooManyOptions<Choice> has more than 64 options");
+};
+
+template <class Stage>
+struct DuplicateStage {
+    static_assert(fixed<DuplicateStage>,
+                  "keel: the app's keel::stages<...> lists the Stage in DuplicateStage<Stage> more than once");
+};
+
+template <class Stage>
+struct NotAStage {
+    static_assert(fixed<NotAStage>,
+                  "keel: the Stage in NotAStage<Stage> is in the app's keel::stages<...> but isn't a stage: a "
+                  "stage is a class with `static constexpr std::string_view name`, and static up(c) and "
+                  "noexcept down(c) for the components that take part");
+};
+
+template <class... None>
+struct TooManyStages {
+    static_assert(fixed<TooManyStages>, "keel: an app has at most 64 stages");
 };
 
 template <class Bundle>

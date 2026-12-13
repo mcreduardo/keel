@@ -13,6 +13,25 @@ namespace keel {
 
 namespace detail {
 
+// Lets keel know a type is a keel::choice without knowing its options.
+struct ChoiceMarker {};
+
+// Derives from keel::choice, publicly or not. False for an incomplete T.
+template <class T>
+constexpr bool isChoiceTypeImpl() {
+    if constexpr (std::is_class_v<T>) {
+        if constexpr (requires { sizeof(T); }) {
+            return std::is_base_of_v<ChoiceMarker, T>;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+}
+template <class T>
+inline constexpr bool isChoiceType = isChoiceTypeImpl<T>();
+
 // An entry of keel::after<...>, as one entry of a component's list.
 template <class T>
 struct After {};
@@ -75,8 +94,9 @@ inline constexpr bool isBundle<bundle<Cs...>> = true;
 
 // An entry that names a type a component can be or provide; any other is InvalidDependency.
 template <class Entry>
-inline constexpr bool validEntry =
-    couldBeComponent<typename Split<Entry>::target> && !isBundle<typename Split<Entry>::target>;
+inline constexpr bool validEntry = couldBeComponent<typename Split<Entry>::target> &&
+                                   !isBundle<typename Split<Entry>::target> &&
+                                   !isChoiceType<typename Split<Entry>::target>;
 template <class... Entries>
 using ValidTargets =
     Concat<std::conditional_t<validEntry<Entries>, TypeList<typename Split<Entries>::target>, TypeList<>>...>;
@@ -166,10 +186,7 @@ struct ExpandImpl<true, Cs...> {
     using type = typename Expand<TypeList<>, TypeList<>, TypeList<>, Cs...>::Expanded;  // the base class
 };
 template <class... Cs>
-using ExpandBundles = typename ExpandImpl<(isBundle<Cs> || ...), Cs...>::type;
-
-// Lets keel know a type is a keel::choice without knowing its options.
-struct ChoiceMarker {};
+using ExpandBundles = typename ExpandImpl<anyOf({isBundle<Cs>...}), Cs...>::type;
 
 template <class T, class... Ts>
 inline constexpr std::size_t indexIn = [] {

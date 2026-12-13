@@ -22,27 +22,46 @@ struct TopologicalOrder {
 };
 
 // Kahn's algorithm, always placing the earliest ready component, so independent components
-// keep the compose<...> order; a ready component of `first` goes before any other. O(N²).
+// keep the composition's order; a ready component of `first` goes before any other. Two passes
+// over the matrix in all (counting, then one column per placement), and a cursor per tier that
+// moves back only to a newly ready component: within Clang's default constexpr steps up to a few
+// hundred components.
 template <std::size_t N>
 constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph, const std::array<bool, N>& first) {
     TopologicalOrder<N> o;
-    std::array<std::size_t, N> waitingFor{};  // dependencies not placed yet
+    std::size_t waitingFor[N + 1] = {};  // dependencies not placed yet (plain arrays: fewer steps)
+    bool placed[N + 1] = {};
     for (std::size_t i = 0; i < N; ++i) {
-        for (std::size_t j = 0; j < N; ++j) waitingFor[i] += graph[i][j] ? 1 : 0;
+        const bool* row = graph[i].data();
+        std::size_t n = 0;
+        for (std::size_t j = 0; j < N; ++j) n += row[j] ? 1 : 0;
+        waitingFor[i] = n;
     }
+    std::size_t cursor[2] = {0, 0};  // [0]: tier `first`, [1]: everything
     while (o.count < N) {
         std::size_t next = N;
-        for (std::size_t i = 0; i < N && next == N; ++i) {
-            if (first[i] && !o.placed[i] && waitingFor[i] == 0) next = i;
+        for (std::size_t& i = cursor[0]; i < N; ++i) {
+            if (first[i] && !placed[i] && waitingFor[i] == 0) {
+                next = i;
+                break;
+            }
         }
-        for (std::size_t i = 0; i < N && next == N; ++i) {
-            if (!o.placed[i] && waitingFor[i] == 0) next = i;
+        if (next == N) {
+            for (std::size_t& i = cursor[1]; i < N; ++i) {
+                if (!placed[i] && waitingFor[i] == 0) {
+                    next = i;
+                    break;
+                }
+            }
         }
         if (next == N) break;  // the rest wait on each other
+        placed[next] = true;
         o.placed[next] = true;
         o.index[o.count++] = next;
         for (std::size_t i = 0; i < N; ++i) {
-            if (graph[i][next]) --waitingFor[i];
+            if (!graph[i].data()[next] || --waitingFor[i] != 0) continue;
+            if (first[i] && i < cursor[0]) cursor[0] = i;
+            if (i < cursor[1]) cursor[1] = i;
         }
     }
     return o;

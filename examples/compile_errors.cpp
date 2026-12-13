@@ -2,7 +2,7 @@
 // Each gives exactly one error, naming the mistake and the types involved. docs/errors.md
 // explains each one and its fix.
 //
-// Build: c++ -std=c++20 -I.. -fsyntax-only -DKEEL_ERROR=6 compile_errors.cpp   (1..44)
+// Build: c++ -std=c++20 -I.. -fsyntax-only -DKEEL_ERROR=6 compile_errors.cpp   (1..49)
 // Without KEEL_ERROR it compiles and does nothing.
 //
 //   The composition                  Interfaces and collections
@@ -21,6 +21,8 @@
 //    17 keel::after<T> in uses<...>    20 CannotDoStage
 //    39 ConstructorMismatch            40 StageNotInApp
 //    42 ThrowingDestructor             41 UndeclaredLifecycle
+//    45 PrivateDeclaration             47 DuplicateStage
+//                                      48 NotAStage
 //
 //   The app                          Boot and choices
 //    21 NotInApp                       29 NotInEveryRun
@@ -33,6 +35,8 @@
 //    43 OwnThreadNotComposed           36 ListedAndOption
 //    44 an external not passed         37 RunTargetNotInEveryRun
 //                                      38 select<X>() with X not an option
+//                                      46 MisplacedChoice
+//                                      49 EmptyChoice
 //   Guards
 //    28 require_valid (reports the mistake itself)
 
@@ -420,6 +424,38 @@ void mistake() { keel::app<Parts, keel::stages<keel::start_stop>, keel::own_thre
 #elif KEEL_ERROR == 44  // a keel::external<T> the app's constructor isn't given
 struct CliArgs {};
 void mistake() { keel::app<keel::composition<keel::external<CliArgs>, Logger, Config>> app; }
+
+#elif KEEL_ERROR == 45  // a declaration keel can't read: private, the default in a class
+class Server {
+    using dependencies = keel::uses<Logger>;
+
+public:
+    explicit Server(dependencies) {}
+};
+void mistake() { keel::app<keel::composition<Server, Logger, Config>> app; }
+
+#elif KEEL_ERROR == 46  // a choice inside an option of another choice: choices don't nest
+struct StorageChoice : keel::choice<DiskStorage, MemoryStorage> {
+    static selection choose(const Config&);
+};
+struct StorageOrNone : keel::choice<keel::bundle<StorageChoice>, keel::none> {
+    static selection choose(const Config&);
+};
+void mistake() { keel::app<keel::composition<keel::boot<Config>, StorageOrNone>> app; }
+
+#elif KEEL_ERROR == 47  // the app lists a stage twice
+using Twice = keel::stages<keel::start_stop, keel::start_stop>;
+void mistake() { keel::app<keel::composition<Logger, Config>, Twice> app; }
+
+#elif KEEL_ERROR == 48  // a type in the app's stages that isn't a stage (no name)
+using Lifecycle = keel::stages<keel::start_stop, Logger>;
+void mistake() { keel::app<keel::composition<Logger, Config>, Lifecycle> app; }
+
+#elif KEEL_ERROR == 49  // a choice with no options
+struct StorageChoice : keel::choice<> {
+    static selection choose(const Config&);
+};
+void mistake() { keel::app<keel::composition<keel::boot<Config>, StorageChoice>> app; }
 
 #endif
 

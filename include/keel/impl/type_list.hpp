@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <initializer_list>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -15,21 +16,37 @@ namespace detail {
 template <class... Ts>
 struct TypeList {};
 
+// Loops, not fold expressions: Clang caps a fold at 256 operands.
+constexpr bool anyOf(std::initializer_list<bool> values) noexcept {
+    for (bool v : values) {
+        if (v) return true;
+    }
+    return false;
+}
+constexpr std::size_t countTrue(std::initializer_list<bool> values) noexcept {
+    std::size_t n = 0;
+    for (bool v : values) n += v ? 1 : 0;
+    return n;
+}
+
 template <class T, class List>
 struct ContainsImpl;
 template <class T, class... Ts>
-struct ContainsImpl<T, TypeList<Ts...>> : std::bool_constant<(std::is_same_v<T, Ts> || ...)> {};
+struct ContainsImpl<T, TypeList<Ts...>> : std::bool_constant<anyOf({std::is_same_v<T, Ts>...})> {};
 template <class T, class List>
 inline constexpr bool contains = ContainsImpl<T, List>::value;
 
-template <class... Ts>
-struct UniqueImpl : std::true_type {};
+template <class T, class List>
+struct CountIn;
 template <class T, class... Ts>
-struct UniqueImpl<T, Ts...> : std::bool_constant<!(std::is_same_v<T, Ts> || ...) && UniqueImpl<Ts...>::value> {};
+struct CountIn<T, TypeList<Ts...>> {
+    static constexpr std::size_t value = countTrue({std::is_same_v<T, Ts>...});
+};
 template <class List>
 struct UniqueList;
 template <class... Ts>
-struct UniqueList<TypeList<Ts...>> : UniqueImpl<Ts...> {};
+struct UniqueList<TypeList<Ts...>>
+    : std::bool_constant<countTrue({(CountIn<Ts, TypeList<Ts...>>::value > 1)...}) == 0> {};
 
 template <class... Lists>
 struct ConcatImpl {

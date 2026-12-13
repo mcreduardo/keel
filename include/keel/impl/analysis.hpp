@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -47,6 +48,8 @@ struct ListInfo {
             return Outcome<DuplicateComponent<C>>{};
         } else if constexpr (earlier<I> > 1) {
             return Outcome<Passed>{};
+        } else if constexpr (isChoiceType<C>) {
+            return Outcome<MisplacedChoice<C>>{};
         } else if constexpr (!isComponentType<C>) {
             return Outcome<NotAComponent<C>>{};
         } else if constexpr (external) {
@@ -116,7 +119,7 @@ struct ComponentsOutcomes<Info, TypeList<Cs...>> {
 template <class C, class S>
 concept canDo = requires(C& c) {
     S::up(c);
-    S::down(c);
+    { S::down(c) } noexcept;
 };
 
 // Each stage C takes part in that the app has is doable; a class written for keel that could do
@@ -165,13 +168,29 @@ template <class AppStages, class Components, class Externals>
 struct StageOutcomes {
     using type = TypeList<>;  // AppStages void: a composition checked on its own
 };
+template <class S>
+concept isStage = requires { std::string_view{S::name}; };
+// The app's own list: each a stage, each once, at most 64. If not, the components aren't checked against it.
+template <class AppStages>
+struct AppStageOutcomes;
+template <class... As>
+struct AppStageOutcomes<TypeList<As...>> {
+    using type = Concat<TypeList<std::conditional_t<(sizeof...(As) > 64), TooManyStages<>, Passed>>,
+                        TypeList<std::conditional_t<!isStage<As>, NotAStage<As>,
+                                                    std::conditional_t<(CountIn<As, TypeList<As...>>::value > 1),
+                                                                       DuplicateStage<As>, Passed>>...>>;
+};
 template <class... As, class... Cs, class Externals>
 struct StageOutcomes<TypeList<As...>, TypeList<Cs...>, Externals> {
-    using type = Concat<typename StagesNotInApp<TypeList<As...>, TypeList<Cs...>>::type,
-                        typename StageOutcomesOf<Cs, TypeList<As...>>::type...>;
+    using Own = typename AppStageOutcomes<TypeList<As...>>::type;
+    using type = typename std::conditional_t<
+        allPassed<Own>,
+        std::type_identity<Concat<typename StagesNotInApp<TypeList<As...>, TypeList<Cs...>>::type,
+                                  typename StageOutcomesOf<Cs, TypeList<As...>>::type...>>,
+        std::type_identity<Own>>::type;
 };
 
-// choose()'s signature: `static selection choose(T&...)`, each T a reference.
+// choose()'s signature: `static selection choose(const T&...)`.
 template <class F, class Pick>
 struct ChooseSignature {
     static constexpr bool valid = false;
@@ -179,7 +198,8 @@ struct ChooseSignature {
 };
 template <class R, class... Ps, class Pick>
 struct ChooseSignature<R (*)(Ps...), Pick> {
-    static constexpr bool valid = std::is_same_v<R, Pick> && (std::is_lvalue_reference_v<Ps> && ...);
+    static constexpr bool valid =
+        std::is_same_v<R, Pick> && ((std::is_lvalue_reference_v<Ps> && std::is_const_v<std::remove_reference_t<Ps>>) && ...);
     using Reads = TypeList<std::remove_cvref_t<Ps>...>;
 };
 template <class R, class... Ps, class Pick>
@@ -270,7 +290,26 @@ template <class L, class Choices = typename L::Choices>
 struct ListingOutcomes;
 template <class L, class... Chs>
 struct ListingOutcomes<L, TypeList<Chs...>> {
+    template <std::size_t I>
+    static constexpr std::size_t earlier = [] {
+        constexpr bool same[] = {false, std::is_same_v<Chs, std::tuple_element_t<I, std::tuple<Chs...>>>...};
+        std::size_t n = 0;
+        for (std::size_t j = 0; j < I; ++j) n += same[j + 1] ? 1 : 0;
+        return n;
+    }();
+    template <class Ch, std::size_t I>
+    using Once = std::conditional_t<earlier<I> == 1, DuplicateComponent<Ch>,
+                                    std::conditional_t<optionCount<OptionsOf<Ch>> == 0, EmptyChoice<Ch>,
+                                                       std::conditional_t<(optionCount<OptionsOf<Ch>> > 64),
+                                                                          TooManyOptions<Ch>, Passed>>>;
+    template <class Indices>
+    struct Each;
+    template <std::size_t... Is>
+    struct Each<std::index_sequence<Is...>> {
+        using type = TypeList<Once<Chs, Is>...>;
+    };
     using type = Concat<TypeList<std::conditional_t<(listSize<typename L::BootEntries> > 1), BootListedTwice<>, Passed>>,
+                        typename Each<std::index_sequence_for<Chs...>>::type,
                         typename OptionOutcomes<Chs, typename L::Listed>::type...>;
 };
 template <class Info, class Choices>

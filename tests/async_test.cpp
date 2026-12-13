@@ -9,6 +9,7 @@
 #include "check.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -877,4 +878,42 @@ TEST(disabled_async_runs_a_parallel_app_in_order_on_the_calling_thread) {
                                                            "deinit Config"}));
         for (const std::string& text : journal.texts()) CHECK(onMainThread(text));
     });
+}
+
+namespace {
+std::vector<char> callingOrder;
+std::mutex callingOrderMutex;
+template <char Name, class... Deps>
+struct Ordered {
+    using dependencies = keel::uses<Deps...>;
+    explicit Ordered(dependencies) {
+        const std::lock_guard lock(callingOrderMutex);
+        callingOrder.push_back(Name);
+    }
+};
+using OrderedA = Ordered<'A'>;
+using OrderedB = Ordered<'B'>;
+using OrderedP = Ordered<'P', OrderedB>;
+}  // namespace
+
+TEST(own_thread_keeps_construction_order_on_the_calling_thread) {
+    callingOrder.clear();
+    keel::app<keel::composition<OrderedA, OrderedB, OrderedP>, keel::stages<keel::start_stop>, keel::own_thread<OrderedP>>
+        app;
+    CHECK((callingOrder == std::vector<char>{'A', 'B', 'P'}));
+}
+
+TEST(worker_call_waits_for_its_own_task) {
+    keel::detail::Worker worker;
+    std::atomic<bool> reported{false};
+    auto slowTail = [](void* flag) {
+        static_cast<std::atomic<bool>*>(flag)->store(true);  // like a step reporting it finished
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    };
+    worker.post(slowTail, &reported);
+    while (!reported.load()) std::this_thread::yield();
+    bool ran = false;
+    auto fn = [&ran] { ran = true; };
+    worker.call(fn);
+    CHECK(ran);
 }

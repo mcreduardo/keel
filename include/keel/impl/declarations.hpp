@@ -163,6 +163,16 @@ struct Wrong {};
 template <template <class...> class K, class... Ts>
 TypeList<Ts...> entriesOfBase(const K<Ts...>*);
 
+// A nested alias must be K<...> itself.
+template <template <class...> class K, class T>
+constexpr auto declaredNestedAs() {
+    if constexpr (isSpecializationOf<T, K>) {
+        return std::type_identity<T>{};
+    } else {
+        return std::type_identity<Wrong<K>>{};
+    }
+}
+
 template <template <class...> class K, class T>
 constexpr auto declaredAs() {
     if constexpr (isSpecializationOf<T, K>) {
@@ -178,7 +188,7 @@ constexpr auto declaredAs() {
 template <class C>
 constexpr auto usesDeclarationOf() {
     if constexpr (requires { typename C::dependencies; }) {
-        return declaredAs<uses, typename C::dependencies>();
+        return declaredNestedAs<uses, typename C::dependencies>();
     } else {
         return declaredAs<uses, keel::dependencies<C>>();
     }
@@ -186,7 +196,7 @@ constexpr auto usesDeclarationOf() {
 template <class C>
 constexpr auto orderingDeclarationOf() {
     if constexpr (requires { typename C::ordering; }) {
-        return declaredAs<after, typename C::ordering>();
+        return declaredNestedAs<after, typename C::ordering>();
     } else {
         return declaredAs<after, keel::ordering<C>>();
     }
@@ -194,7 +204,7 @@ constexpr auto orderingDeclarationOf() {
 template <class C>
 constexpr auto providesDeclarationOf() {
     if constexpr (requires { typename C::provides; }) {
-        return declaredAs<implements, typename C::provides>();
+        return declaredNestedAs<implements, typename C::provides>();
     } else {
         return declaredAs<implements, keel::provides<C>>();
     }
@@ -202,7 +212,7 @@ constexpr auto providesDeclarationOf() {
 template <class C>
 constexpr auto lifecycleDeclarationOf() {
     if constexpr (requires { typename C::lifecycle; }) {
-        return declaredAs<stages, typename C::lifecycle>();
+        return declaredNestedAs<stages, typename C::lifecycle>();
     } else {
         return declaredAs<stages, keel::lifecycle<C>>();
     }

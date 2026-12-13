@@ -468,3 +468,31 @@ TEST(a_long_chain_listed_backwards_composes) {
     app.run([] {});
     CHECK(app.timings().size() == chainLength + 2 * (chainLength - 1));
 }
+
+namespace {
+struct Cycled {
+    using lifecycle = keel::stages<keel::start_stop>;
+    void start() {}
+    void stop() noexcept {}
+};
+using CycledApp = keel::app<keel::composition<Cycled>>;
+}  // namespace
+
+TEST(testing_cycles_keep_every_timing) {
+    std::size_t steps = 0;
+    {
+        CycledApp app;
+        for (int i = 0; i < 5; ++i) {
+            keel::testing::up<keel::start_stop>(app);
+            keel::testing::down<keel::start_stop>(app);
+        }
+        steps = app.timings().size();
+    }
+    CHECK(steps == 11);  // construct, then 5 ups and 5 downs
+}
+
+TEST(testing_up_after_run_throws) {
+    CycledApp app;
+    app.run([] {});
+    CHECK_THROWS(keel::testing::up<keel::start_stop>(app));
+}

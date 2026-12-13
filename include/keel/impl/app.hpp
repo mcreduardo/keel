@@ -178,7 +178,6 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>, TypeList<Ss...>, Policy> {
     static_assert(Pol::known,
                   "keel: the third template argument of keel::app is an execution policy: keel::sequential, "
                   "keel::own_thread<...> or keel::parallel");
-    static_assert(sizeof...(Ss) <= 64, "keel: an app has at most 64 stages");
     using Outcomes =
         Concat<typename Checks::Outcomes, typename PolicyOutcomes<typename Pol::Pinned, typename Checks::Universe>::type>;
     static_assert(sizeof(Report<Outcomes>) > 0);
@@ -396,8 +395,11 @@ private:
                 bool failed) noexcept {
         const auto duration = std::chrono::steady_clock::now() - begin;
         const std::lock_guard lock(timingsMutex_);
-        if (timings_.size() == timings_.capacity()) return;  // reserved for every call: never reached
-        timings_.push_back(timing{name, s, stage, std::chrono::duration_cast<std::chrono::nanoseconds>(duration), failed});
+        try {  // reserved for one pass; keel::testing cycles may grow it
+            timings_.push_back(
+                timing{name, s, stage, std::chrono::duration_cast<std::chrono::nanoseconds>(duration), failed});
+        } catch (...) {  // std::bad_alloc: the entry is lost, the step isn't
+        }
     }
 
     // ---- Construction.
@@ -419,7 +421,7 @@ private:
     }
     template <class... Xs>
     void bindExternals([[maybe_unused]] Xs&... externals) {
-        if constexpr (std::is_same_v<TypeList<Xs...>, Externals>) (slot<Xs>().bind(externals), ...);
+        if constexpr (wellFormed && std::is_same_v<TypeList<Xs...>, Externals>) (slot<Xs>().bind(externals), ...);
     }
 
     template <class C>
@@ -474,11 +476,18 @@ private:
     }
     template <class T, class Array, std::size_t... Js>
     void fillAll([[maybe_unused]] Array& array, [[maybe_unused]] std::size_t& n, std::index_sequence<Js...>) {
-        (fillOne(array, n, builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()), ...);
+        for (auto provider : providerTable<T>(std::index_sequence<Js...>{})) {
+            if (T* p = provider(*this)) array[n++] = p;
+        }
     }
-    template <class Array, class T>
-    static void fillOne(Array& array, std::size_t& n, T* provider) noexcept {
-        if (provider != nullptr) array[n++] = provider;
+    // Per provider of T, in construction order: a function giving it as a T*, or nullptr if not built.
+    template <class T, std::size_t J>
+    static T* providerAt(AppImpl& app) noexcept {
+        return app.template builtAs<T, typename Info::template At<Info::template providersInOrder<T>[J]>>();
+    }
+    template <class T, std::size_t... Js>
+    static constexpr std::array<T* (*)(AppImpl&) noexcept, sizeof...(Js)> providerTable(std::index_sequence<Js...>) noexcept {
+        return {&providerAt<T, Js>...};
     }
 
     // The components of one construction stage: keel::boot<...> (bootOnly), or the rest: what's
@@ -702,13 +711,13 @@ private:
 
     template <class T, std::size_t... Js>
     T* builtProvider(std::index_sequence<Js...>) {
-        T* found = nullptr;
-        ((found = found != nullptr ? found : builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()),
-         ...);
-        return found;
+        for (auto provider : providerTable<T>(std::index_sequence<Js...>{})) {
+            if (T* p = provider(*this)) return p;
+        }
+        return nullptr;
     }
     template <class T, class C>
-    T* builtAs() {
+    T* builtAs() noexcept {
         if constexpr (convertsTo<C, T>()) {
             auto& s = slot<C>();
             if (s.built()) return static_cast<T*>(&s.get());
@@ -726,9 +735,12 @@ private:
         std::vector<TypeId> seen;
         referredBy(visit, seen, Sorted{});
     }
-    template <class Visit, class... Sorted_>
-    static void referredBy(Visit& visit, std::vector<TypeId>& seen, TypeList<Sorted_...>) {
-        (referredIn(visit, seen, EdgeEntries<Sorted_>{}), ...);
+    template <class Visit>
+    static void referredBy(Visit&, std::vector<TypeId>&, TypeList<>) {}
+    template <class Visit, class First, class... Rest>
+    static void referredBy(Visit& visit, std::vector<TypeId>& seen, TypeList<First, Rest...>) {
+        referredIn(visit, seen, EdgeEntries<First>{});
+        referredBy(visit, seen, TypeList<Rest...>{});
     }
     template <class Visit, class... Entries>
     static void referredIn(Visit& visit, std::vector<TypeId>& seen, TypeList<Entries...>) {
@@ -748,9 +760,14 @@ private:
     // Node n<i> is the i-th component of the composition; written in construction order (Ks).
     template <std::size_t... Ks>
     void dotNodes(std::string& out, const std::vector<std::string>& interfaces, std::index_sequence<Ks...>) const {
-        (dotNode<typename Info::template At<Info::order.index[Ks]>>(out, Info::order.index[Ks], Ks,
-                                                                    interfaces[Info::order.index[Ks]]),
-         ...);
+        using Write = void (*)(const AppImpl&, std::string&, const std::vector<std::string>&);
+        static constexpr Write writers[] = {&dotNodeAt<Ks>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Ks); ++k) writers[k](*this, out, interfaces);
+    }
+    template <std::size_t K>
+    static void dotNodeAt(const AppImpl& app, std::string& out, const std::vector<std::string>& interfaces) {
+        constexpr std::size_t i = Info::order.index[K];
+        app.template dotNode<typename Info::template At<i>>(out, i, K, interfaces[i]);
     }
     template <class C>
     void dotNode(std::string& out, std::size_t i, std::size_t k, std::string_view interfaces) const {
@@ -776,7 +793,9 @@ private:
     }
     template <class T, std::size_t... Js>
     static void dotInterfaces([[maybe_unused]] std::vector<std::string>& interfaces, std::index_sequence<Js...>) {
-        (dotInterface<T, Info::template providersInOrder<T>[Js]>(interfaces), ...);
+        using Write = void (*)(std::vector<std::string>&);
+        static constexpr Write writers[] = {&dotInterface<T, Info::template providersInOrder<T>[Js]>..., nullptr};
+        for (std::size_t j = 0; j < sizeof...(Js); ++j) writers[j](interfaces);
     }
     template <class T, std::size_t i>
     static void dotInterface(std::vector<std::string>& interfaces) {
@@ -788,9 +807,15 @@ private:
     }
     template <std::size_t... Ks>
     static void dotEdges(std::string& out, std::index_sequence<Ks...>) {
-        (dotEdgesOf<typename Info::template At<Info::order.index[Ks]>>(
-             out, Info::order.index[Ks], EdgeEntries<typename Info::template At<Info::order.index[Ks]>>{}),
-         ...);
+        using Write = void (*)(std::string&);
+        static constexpr Write writers[] = {&dotEdgesAt<Ks>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Ks); ++k) writers[k](out);
+    }
+    template <std::size_t K>
+    static void dotEdgesAt(std::string& out) {
+        constexpr std::size_t i = Info::order.index[K];
+        using C = typename Info::template At<i>;
+        dotEdgesOf<C>(out, i, EdgeEntries<C>{});
     }
     template <class C, class... Entries>
     static void dotEdgesOf([[maybe_unused]] std::string& out, [[maybe_unused]] std::size_t from, TypeList<Entries...>) {
@@ -836,6 +861,7 @@ struct StageAccess {
     static void up(App& a) {
         auto& impl = static_cast<typename App::Impl&>(a);
         constexpr std::size_t s = App::template stageIndex<S>;
+        if (impl.ran_) throw error("keel: testing::up after run(): an app's stages come up once");
         if (impl.level_ != s) {
             throw error(concat({"keel: testing::up<", typeName<S>(),
                                 ">(): stages come up one at a time, in the app's order; it isn't the next one"}));
@@ -892,7 +918,10 @@ private:
     }
     template <class... Cs>
     static constexpr std::size_t edgesTotal(detail::TypeList<Cs...>) {
-        return (std::size_t{0} + ... + edgeCount<Cs>());
+        constexpr std::size_t counts[] = {edgeCount<Cs>()..., 0};
+        std::size_t total = 0;
+        for (std::size_t c : counts) total += c;
+        return total;
     }
     template <std::size_t... Os>
     static constexpr std::string_view optionOf(std::size_t i, std::index_sequence<Os...>) {
@@ -903,37 +932,51 @@ private:
          ...);
         return out;
     }
-    template <std::size_t E, class C, class... Es>
-    static constexpr void addEdges(std::array<edge, E>& edges, std::size_t& n, std::size_t from,
-                                   const std::array<std::size_t, Info::size>& positionOfIndex, detail::TypeList<Es...>) {
-        (addEdgesOf<E, C, Es>(edges, n, from, positionOfIndex), ...);
-    }
-    template <std::size_t E, class C, class Entry>
-    static constexpr void addEdgesOf(std::array<edge, E>& edges, std::size_t& n, std::size_t from,
-                                     const std::array<std::size_t, Info::size>& positionOfIndex) {
+    static constexpr std::array<std::size_t, Info::size> positionOfIndex = [] {
+        std::array<std::size_t, Info::size> out{};
+        for (std::size_t k = 0; k < Info::size; ++k) out[Info::order.index[k]] = k;
+        return out;
+    }();
+    template <class C, class Entry, std::size_t M>
+    static constexpr void addEdgesOf(std::array<edge, M>& edges, std::size_t& n) {
         const typename Info::Row row = Info::template edgesOf<C, Entry>();
         for (std::size_t j = 0; j < Info::size; ++j) {
-            if (row[j]) edges[n++] = edge{from, positionOfIndex[j], detail::edgeKindOf(detail::Split<Entry>::use)};
+            if (row[j]) {
+                edges[n++] = edge{positionOfIndex[Info::template index<C>], positionOfIndex[j],
+                                  detail::edgeKindOf(detail::Split<Entry>::use)};
+            }
         }
     }
-    template <std::size_t E, class C>
-    static constexpr void addNode(graph<Info::size, E>& g, std::size_t& n, std::size_t k,
-                                  const std::array<std::size_t, Info::size>& positionOfIndex) {
-        constexpr std::size_t i = Info::template index<C>;
-        g.nodes[k] = node{detail::typeName<C>(), Info::boot[i] && !Info::external[i], Info::external[i],
-                          optionOf(i, std::make_index_sequence<Info::choiceCount>{})};
-        if constexpr (!Info::Places::template external<C>) {
-            addEdges<E, C>(g.edges, n, k, positionOfIndex, detail::EntriesOf<C>{});
+    template <class C, class... Es>
+    static constexpr auto edgesOfNode(detail::TypeList<Es...>) {
+        std::array<edge, edgeCount<C>()> out{};
+        std::size_t n = 0;
+        (addEdgesOf<C, Es>(out, n), ...);  // a component's own entries: a short list
+        return out;
+    }
+    // Per component, a constant of its own: each gets its own constexpr step budget.
+    template <class C>
+    static constexpr auto nodeEdges = [] {
+        if constexpr (Info::Places::template external<C>) {
+            return std::array<edge, 0>{};
+        } else {
+            return edgesOfNode<C>(detail::EntriesOf<C>{});
         }
+    }();
+    template <std::size_t E, class C>
+    static constexpr void addNode(graph<Info::size, E>& g, std::size_t& n) {
+        constexpr std::size_t i = Info::template index<C>;
+        g.nodes[positionOfIndex[i]] = node{detail::typeName<C>(), Info::boot[i] && !Info::external[i],
+                                           Info::external[i], optionOf(i, std::make_index_sequence<Info::choiceCount>{})};
+        for (const edge& e : nodeEdges<C>) g.edges[n++] = e;
     }
     template <std::size_t E, class... Cs>
     static constexpr graph<Info::size, E> build(detail::TypeList<Cs...>) {
         graph<Info::size, E> g{};
-        std::array<std::size_t, Info::size> positionOfIndex{};
-        for (std::size_t k = 0; k < Info::size; ++k) positionOfIndex[Info::order.index[k]] = k;
-        std::size_t k = 0;
         std::size_t n = 0;
-        ((addNode<E, Cs>(g, n, k, positionOfIndex), ++k), ...);
+        using Add = void (*)(graph<Info::size, E>&, std::size_t&);
+        constexpr Add adders[] = {&addNode<E, Cs>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Cs); ++k) adders[k](g, n);
         return g;
     }
 

@@ -110,7 +110,7 @@ inline constexpr std::uint64_t maskOf<C, TypeList<Options...>> = [] {
     constexpr bool member[] = {false, contains<C, MembersOf<Options>>...};
     std::uint64_t mask = 0;
     for (std::size_t o = 0; o + 1 < std::size(member); ++o) {
-        if (member[o + 1]) mask |= std::uint64_t{1} << o;
+        if (member[o + 1] && o < 64) mask |= std::uint64_t{1} << o;
     }
     return mask;
 }();
@@ -130,14 +130,13 @@ struct Placement<TypeList<Xs...>, TypeList<Bs...>, TypeList<Ms...>, TypeList<Chs
     static constexpr std::size_t choiceCount = sizeof...(Chs);
     using Masks = std::array<std::uint64_t, choiceCount>;
     static constexpr std::array<std::size_t, choiceCount> optionCounts{optionCount<OptionsOf<Chs>>...};
-    static_assert(((optionCount<OptionsOf<Chs>> <= 64) && ...), "keel: a keel::choice has at most 64 options");
 
     template <class C>
-    static constexpr bool external = (std::is_same_v<C, Xs> || ...);
+    static constexpr bool external = contains<C, TypeList<Xs...>>;
     template <class C>
-    static constexpr bool boot = external<C> || (std::is_same_v<C, Bs> || ...);
+    static constexpr bool boot = external<C> || contains<C, TypeList<Bs...>>;
     template <class C>
-    static constexpr bool always = boot<C> || (std::is_same_v<C, Ms> || ...);
+    static constexpr bool always = boot<C> || contains<C, TypeList<Ms...>>;
     template <class C>
     static constexpr Masks masks{maskOf<C, OptionsOf<Chs>>...};
 };

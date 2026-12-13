@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string_view>
+#include <type_traits>
 
 namespace keel {
 
@@ -18,13 +19,28 @@ struct fixed_string {
     constexpr std::string_view view() const noexcept { return {text, N - 1}; }
 };
 
+namespace detail {
+template <class T>
+struct NamedDependencies {
+    using type = uses<>;
+};
+template <class T>
+    requires requires { typename T::dependencies; }
+struct NamedDependencies<T> {
+    using type = typename T::dependencies;
+};
+}  // namespace detail
+
 /// A distinct type per instance of T. T declares its dependencies and has a constructor
-/// `T(dependencies d, std::string_view instance)`, e.g. to read its own section of a configuration.
+/// `T(dependencies d, std::string_view instance)`; without it, keel reports ConstructorMismatch.
 template <class T, fixed_string Name>
 class named : public T {
 public:
     static constexpr std::string_view instance = Name.view();
-    explicit named(typename T::dependencies d) : T(d, instance) {}
+    using dependencies = typename detail::NamedDependencies<T>::type;
+    explicit named(dependencies d)
+        requires std::is_constructible_v<T, dependencies, std::string_view>
+        : T(d, instance) {}
 };
 
 }  // namespace keel

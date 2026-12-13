@@ -42,19 +42,20 @@ public:
         thread_.join();
     }
 
-    // Runs task(arg) on the thread; the previous task has finished.
+    // Runs task(arg) on the thread, after the tasks posted before it.
     void post(void (*task)(void*), void* arg) noexcept {
         {
             const std::lock_guard lock(mutex_);
             task_ = task;
             arg_ = arg;
-            busy_ = true;
+            ++posted_;
         }
         changed_.notify_all();
     }
+    // Until every task posted so far has finished.
     void wait() noexcept {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [this] { return !busy_; });
+        changed_.wait(lock, [this] { return done_ == posted_; });
     }
     // Runs fn() on the thread and waits for it; fn doesn't throw.
     template <class Fn>
@@ -74,7 +75,7 @@ private:
             lock.unlock();
             task(arg);  // doesn't throw
             lock.lock();
-            busy_ = false;
+            ++done_;
             changed_.notify_all();
         }
     }
@@ -83,7 +84,8 @@ private:
     std::condition_variable changed_;
     void (*task_)(void*) = nullptr;
     void* arg_ = nullptr;
-    bool busy_ = false;
+    std::size_t posted_ = 0;
+    std::size_t done_ = 0;
     bool stopping_ = false;
     std::thread thread_;  // last: started once the rest is ready
 };
@@ -120,10 +122,6 @@ public:
                 if (steps_.waitsFor(i, j)) dependencies_[i].push_back(j);
             }
             tasks_[i] = Task{this, i};
-        }
-        for (std::size_t i = size_; i-- > 0;) {  // what a threaded step waits for, directly or not
-            if (steps_.where(i) == Where::local && feedsThreads_[i] == 0) continue;
-            for (std::size_t j : dependencies_[i]) feedsThreads_[j] = 1;
         }
     }
     Schedule(const Schedule&) = delete;
@@ -201,10 +199,8 @@ private:
             if (go) s.status_[task.i] = Status::running;
         }
         if (go) s.execute(task.i);
-        {
-            const std::lock_guard lock(s.mutex_);
-            ++s.finished_;
-        }
+        const std::lock_guard lock(s.mutex_);  // held while notifying: the Schedule ends once it sees finished_
+        ++s.finished_;
         s.changed_.notify_all();
     }
 
@@ -225,20 +221,17 @@ private:
             execute(next);
         }
     }
-    // With mutex_ held: the first ready step this thread may take, preferring one a threaded step
-    // waits for; more: one is still pending.
+    // With mutex_ held: the first ready step this thread may take, in construction order; more: one
+    // is still pending.
     std::size_t nextFor(bool calling, bool& more) const {
         more = false;
-        std::size_t first = size_;
         for (std::size_t i = 0; i < size_; ++i) {
             const Where w = steps_.where(i);
             if (w == Where::pinned || (w == Where::local && !calling) || status_[i] != Status::pending) continue;
             more = true;
-            if (!ready(i)) continue;
-            if (feedsThreads_[i] != 0) return i;
-            if (first == size_) first = i;
+            if (ready(i)) return i;
         }
-        return first;
+        return size_;
     }
 
     void execute(std::size_t i) {
@@ -280,7 +273,6 @@ private:
     Steps& steps_;
     const std::size_t size_;
     std::vector<std::vector<std::size_t>> dependencies_;  // constant: per step, earlier ones it waits for
-    std::vector<unsigned char> feedsThreads_ = std::vector<unsigned char>(size_, 0);  // constant after construction
     std::vector<std::thread> helpers_;                    // used by the calling thread only
 
     std::mutex mutex_;

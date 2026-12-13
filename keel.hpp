@@ -182,21 +182,37 @@ namespace detail {
 template <class... Ts>
 struct TypeList {};
 
+// Loops, not fold expressions: Clang caps a fold at 256 operands.
+constexpr bool anyOf(std::initializer_list<bool> values) noexcept {
+    for (bool v : values) {
+        if (v) return true;
+    }
+    return false;
+}
+constexpr std::size_t countTrue(std::initializer_list<bool> values) noexcept {
+    std::size_t n = 0;
+    for (bool v : values) n += v ? 1 : 0;
+    return n;
+}
+
 template <class T, class List>
 struct ContainsImpl;
 template <class T, class... Ts>
-struct ContainsImpl<T, TypeList<Ts...>> : std::bool_constant<(std::is_same_v<T, Ts> || ...)> {};
+struct ContainsImpl<T, TypeList<Ts...>> : std::bool_constant<anyOf({std::is_same_v<T, Ts>...})> {};
 template <class T, class List>
 inline constexpr bool contains = ContainsImpl<T, List>::value;
 
-template <class... Ts>
-struct UniqueImpl : std::true_type {};
+template <class T, class List>
+struct CountIn;
 template <class T, class... Ts>
-struct UniqueImpl<T, Ts...> : std::bool_constant<!(std::is_same_v<T, Ts> || ...) && UniqueImpl<Ts...>::value> {};
+struct CountIn<T, TypeList<Ts...>> {
+    static constexpr std::size_t value = countTrue({std::is_same_v<T, Ts>...});
+};
 template <class List>
 struct UniqueList;
 template <class... Ts>
-struct UniqueList<TypeList<Ts...>> : UniqueImpl<Ts...> {};
+struct UniqueList<TypeList<Ts...>>
+    : std::bool_constant<countTrue({(CountIn<Ts, TypeList<Ts...>>::value > 1)...}) == 0> {};
 
 template <class... Lists>
 struct ConcatImpl {
@@ -315,6 +331,25 @@ inline std::string concat(std::initializer_list<std::string_view> parts) {
     return out;
 }
 
+// Lets keel know a type is a keel::choice without knowing its options.
+struct ChoiceMarker {};
+
+// Derives from keel::choice, publicly or not. False for an incomplete T.
+template <class T>
+constexpr bool isChoiceTypeImpl() {
+    if constexpr (std::is_class_v<T>) {
+        if constexpr (requires { sizeof(T); }) {
+            return std::is_base_of_v<ChoiceMarker, T>;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+}
+template <class T>
+inline constexpr bool isChoiceType = isChoiceTypeImpl<T>();
+
 // An entry of keel::after<...>, as one entry of a component's list.
 template <class T>
 struct After {};
@@ -377,8 +412,9 @@ inline constexpr bool isBundle<bundle<Cs...>> = true;
 
 // An entry that names a type a component can be or provide; any other is InvalidDependency.
 template <class Entry>
-inline constexpr bool validEntry =
-    couldBeComponent<typename Split<Entry>::target> && !isBundle<typename Split<Entry>::target>;
+inline constexpr bool validEntry = couldBeComponent<typename Split<Entry>::target> &&
+                                   !isBundle<typename Split<Entry>::target> &&
+                                   !isChoiceType<typename Split<Entry>::target>;
 template <class... Entries>
 using ValidTargets =
     Concat<std::conditional_t<validEntry<Entries>, TypeList<typename Split<Entries>::target>, TypeList<>>...>;
@@ -468,10 +504,7 @@ struct ExpandImpl<true, Cs...> {
     using type = typename Expand<TypeList<>, TypeList<>, TypeList<>, Cs...>::Expanded;  // the base class
 };
 template <class... Cs>
-using ExpandBundles = typename ExpandImpl<(isBundle<Cs> || ...), Cs...>::type;
-
-// Lets keel know a type is a keel::choice without knowing its options.
-struct ChoiceMarker {};
+using ExpandBundles = typename ExpandImpl<anyOf({isBundle<Cs>...}), Cs...>::type;
 
 template <class T, class... Ts>
 inline constexpr std::size_t indexIn = [] {
@@ -653,6 +686,16 @@ struct Wrong {};
 template <template <class...> class K, class... Ts>
 TypeList<Ts...> entriesOfBase(const K<Ts...>*);
 
+// A nested alias must be K<...> itself.
+template <template <class...> class K, class T>
+constexpr auto declaredNestedAs() {
+    if constexpr (isSpecializationOf<T, K>) {
+        return std::type_identity<T>{};
+    } else {
+        return std::type_identity<Wrong<K>>{};
+    }
+}
+
 template <template <class...> class K, class T>
 constexpr auto declaredAs() {
     if constexpr (isSpecializationOf<T, K>) {
@@ -668,7 +711,7 @@ constexpr auto declaredAs() {
 template <class C>
 constexpr auto usesDeclarationOf() {
     if constexpr (requires { typename C::dependencies; }) {
-        return declaredAs<uses, typename C::dependencies>();
+        return declaredNestedAs<uses, typename C::dependencies>();
     } else {
         return declaredAs<uses, keel::dependencies<C>>();
     }
@@ -676,7 +719,7 @@ constexpr auto usesDeclarationOf() {
 template <class C>
 constexpr auto orderingDeclarationOf() {
     if constexpr (requires { typename C::ordering; }) {
-        return declaredAs<after, typename C::ordering>();
+        return declaredNestedAs<after, typename C::ordering>();
     } else {
         return declaredAs<after, keel::ordering<C>>();
     }
@@ -684,7 +727,7 @@ constexpr auto orderingDeclarationOf() {
 template <class C>
 constexpr auto providesDeclarationOf() {
     if constexpr (requires { typename C::provides; }) {
-        return declaredAs<implements, typename C::provides>();
+        return declaredNestedAs<implements, typename C::provides>();
     } else {
         return declaredAs<implements, keel::provides<C>>();
     }
@@ -692,7 +735,7 @@ constexpr auto providesDeclarationOf() {
 template <class C>
 constexpr auto lifecycleDeclarationOf() {
     if constexpr (requires { typename C::lifecycle; }) {
-        return declaredAs<stages, typename C::lifecycle>();
+        return declaredNestedAs<stages, typename C::lifecycle>();
     } else {
         return declaredAs<stages, keel::lifecycle<C>>();
     }
@@ -807,7 +850,7 @@ inline constexpr std::uint64_t maskOf<C, TypeList<Options...>> = [] {
     constexpr bool member[] = {false, contains<C, MembersOf<Options>>...};
     std::uint64_t mask = 0;
     for (std::size_t o = 0; o + 1 < std::size(member); ++o) {
-        if (member[o + 1]) mask |= std::uint64_t{1} << o;
+        if (member[o + 1] && o < 64) mask |= std::uint64_t{1} << o;
     }
     return mask;
 }();
@@ -827,14 +870,13 @@ struct Placement<TypeList<Xs...>, TypeList<Bs...>, TypeList<Ms...>, TypeList<Chs
     static constexpr std::size_t choiceCount = sizeof...(Chs);
     using Masks = std::array<std::uint64_t, choiceCount>;
     static constexpr std::array<std::size_t, choiceCount> optionCounts{optionCount<OptionsOf<Chs>>...};
-    static_assert(((optionCount<OptionsOf<Chs>> <= 64) && ...), "keel: a keel::choice has at most 64 options");
 
     template <class C>
-    static constexpr bool external = (std::is_same_v<C, Xs> || ...);
+    static constexpr bool external = contains<C, TypeList<Xs...>>;
     template <class C>
-    static constexpr bool boot = external<C> || (std::is_same_v<C, Bs> || ...);
+    static constexpr bool boot = external<C> || contains<C, TypeList<Bs...>>;
     template <class C>
-    static constexpr bool always = boot<C> || (std::is_same_v<C, Ms> || ...);
+    static constexpr bool always = boot<C> || contains<C, TypeList<Ms...>>;
     template <class C>
     static constexpr Masks masks{maskOf<C, OptionsOf<Chs>>...};
 };
@@ -1145,8 +1187,8 @@ template <class Component, class Stage>
 struct CannotDoStage {
     static_assert(fixed<CannotDoStage>,
                   "keel: the Component in CannotDoStage<Component, Stage> takes part in Stage, and Stage::up(c) or "
-                  "Stage::down(c) doesn't compile for it (keel::start_stop needs `void start()` and "
-                  "`void stop() noexcept`)");
+                  "Stage::down(c) doesn't compile for it, or down isn't noexcept (keel::start_stop needs "
+                  "`void start()` and `void stop() noexcept`)");
 };
 
 template <class Component, class Stage>
@@ -1228,8 +1270,8 @@ struct BadChoose {
     static_assert(fixed<BadChoose>,
                   "keel: the Choice in BadChoose<Choice> needs one function `static selection choose(const T&...)`: "
                   "static, not a template, not overloaded, returning selection (made by select<Option>()), each "
-                  "parameter a reference to a component of keel::boot<...> or an external (or an interface one of "
-                  "them provides).");
+                  "parameter a const reference to a component of keel::boot<...> or an external (or an interface "
+                  "one of them provides).");
 };
 
 template <class Choice, class T>
@@ -1292,6 +1334,46 @@ struct OrderingInUses {
     static_assert(fixed<OrderingInUses>,
                   "keel: the Component in OrderingInUses<Component, Ordering> lists keel::after<...> in its "
                   "keel::uses<...>; ordering has its own declaration: `using ordering = keel::after<...>;`");
+};
+
+template <class Choice>
+struct MisplacedChoice {
+    static_assert(fixed<MisplacedChoice>,
+                  "keel: the Choice in MisplacedChoice<Choice> is a keel::choice in a place keel doesn't make "
+                  "choices: choices don't nest (no choice inside an option) and aren't boot components. List it "
+                  "in the composition (or in a keel::bundle<...> listed there), and derive from keel::choice "
+                  "publicly");
+};
+
+template <class Choice>
+struct EmptyChoice {
+    static_assert(fixed<EmptyChoice>,
+                  "keel: the Choice in EmptyChoice<Choice> has no options; list at least one (keel::none for "
+                  "nothing)");
+};
+
+template <class Choice>
+struct TooManyOptions {
+    static_assert(fixed<TooManyOptions>, "keel: the Choice in TooManyOptions<Choice> has more than 64 options");
+};
+
+template <class Stage>
+struct DuplicateStage {
+    static_assert(fixed<DuplicateStage>,
+                  "keel: the app's keel::stages<...> lists the Stage in DuplicateStage<Stage> more than once");
+};
+
+template <class Stage>
+struct NotAStage {
+    static_assert(fixed<NotAStage>,
+                  "keel: the Stage in NotAStage<Stage> is in the app's keel::stages<...> but isn't a stage: a "
+                  "stage is a class with `static constexpr std::string_view name`, and static up(c) and "
+                  "noexcept down(c) for the components that take part");
+};
+
+template <class... None>
+struct TooManyStages {
+    static_assert(fixed<TooManyStages>, "keel: an app has at most 64 stages");
 };
 
 template <class Bundle>
@@ -1431,27 +1513,46 @@ struct TopologicalOrder {
 };
 
 // Kahn's algorithm, always placing the earliest ready component, so independent components
-// keep the compose<...> order; a ready component of `first` goes before any other. O(N²).
+// keep the composition's order; a ready component of `first` goes before any other. Two passes
+// over the matrix in all (counting, then one column per placement), and a cursor per tier that
+// moves back only to a newly ready component: within Clang's default constexpr steps up to a few
+// hundred components.
 template <std::size_t N>
 constexpr TopologicalOrder<N> topologicalOrder(const Graph<N>& graph, const std::array<bool, N>& first) {
     TopologicalOrder<N> o;
-    std::array<std::size_t, N> waitingFor{};  // dependencies not placed yet
+    std::size_t waitingFor[N + 1] = {};  // dependencies not placed yet (plain arrays: fewer steps)
+    bool placed[N + 1] = {};
     for (std::size_t i = 0; i < N; ++i) {
-        for (std::size_t j = 0; j < N; ++j) waitingFor[i] += graph[i][j] ? 1 : 0;
+        const bool* row = graph[i].data();
+        std::size_t n = 0;
+        for (std::size_t j = 0; j < N; ++j) n += row[j] ? 1 : 0;
+        waitingFor[i] = n;
     }
+    std::size_t cursor[2] = {0, 0};  // [0]: tier `first`, [1]: everything
     while (o.count < N) {
         std::size_t next = N;
-        for (std::size_t i = 0; i < N && next == N; ++i) {
-            if (first[i] && !o.placed[i] && waitingFor[i] == 0) next = i;
+        for (std::size_t& i = cursor[0]; i < N; ++i) {
+            if (first[i] && !placed[i] && waitingFor[i] == 0) {
+                next = i;
+                break;
+            }
         }
-        for (std::size_t i = 0; i < N && next == N; ++i) {
-            if (!o.placed[i] && waitingFor[i] == 0) next = i;
+        if (next == N) {
+            for (std::size_t& i = cursor[1]; i < N; ++i) {
+                if (!placed[i] && waitingFor[i] == 0) {
+                    next = i;
+                    break;
+                }
+            }
         }
         if (next == N) break;  // the rest wait on each other
+        placed[next] = true;
         o.placed[next] = true;
         o.index[o.count++] = next;
         for (std::size_t i = 0; i < N; ++i) {
-            if (graph[i][next]) --waitingFor[i];
+            if (!graph[i].data()[next] || --waitingFor[i] != 0) continue;
+            if (first[i] && i < cursor[0]) cursor[0] = i;
+            if (i < cursor[1]) cursor[1] = i;
         }
     }
     return o;
@@ -1680,18 +1781,22 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         }
         return false;
     }();
-    // The first choice an option of which holds a provider of T (void if none): named in diagnostics.
-    template <class T>
+    // The choice named in diagnostics: one an option of which holds a provider of T, preferring one
+    // the user (index; size for the root) isn't inside, whose picks can leave the user without T.
+    template <class T, std::size_t user = size>
     static constexpr std::size_t choiceIndexOf = [] {
+        std::size_t first = choiceCount;
         for (std::size_t k = 0; k < choiceCount; ++k) {
             for (std::size_t i = 0; i < size; ++i) {
-                if (providers<T>[i] && !always[i] && masks[i][k] != 0) return k;
+                if (!providers<T>[i] || always[i] || masks[i][k] == 0) continue;
+                if (user == size || masks[user][k] == 0) return k;
+                if (first == choiceCount) first = k;
             }
         }
-        return choiceCount;
+        return first;
     }();
-    template <class T>
-    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T>>;
+    template <class T, std::size_t user = size>
+    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T, user>>;
     // A boot component may only use boot components.
     template <class T>
     static constexpr bool outsideBoot = [] {
@@ -1777,7 +1882,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         } else if constexpr (resolution<T, index<C>> == Resolution::ambiguous) {
             return Outcome<AmbiguousDependency<C, T, Providers<T>>>{};
         } else if constexpr (resolution<T, index<C>> == Resolution::partial && use == Use::required) {
-            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T, index<C>>>>{};
         } else {
             return Outcome<Passed>{};
         }
@@ -1795,7 +1900,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         } else if constexpr (use == Use::all && providerCount<T> == 0) {
             return Outcome<MissingProvider<C, T>>{};
         } else if constexpr (use == Use::all && !isProvider<T, C> && !boundsFor(providers<T>, index<C>).sure) {
-            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T, index<C>>>>{};
         } else {
             return Outcome<Passed>{};  // absent and optional or ordering only, or a collection
         }
@@ -1869,6 +1974,8 @@ struct ListInfo {
             return Outcome<DuplicateComponent<C>>{};
         } else if constexpr (earlier<I> > 1) {
             return Outcome<Passed>{};
+        } else if constexpr (isChoiceType<C>) {
+            return Outcome<MisplacedChoice<C>>{};
         } else if constexpr (!isComponentType<C>) {
             return Outcome<NotAComponent<C>>{};
         } else if constexpr (external) {
@@ -1938,7 +2045,7 @@ struct ComponentsOutcomes<Info, TypeList<Cs...>> {
 template <class C, class S>
 concept canDo = requires(C& c) {
     S::up(c);
-    S::down(c);
+    { S::down(c) } noexcept;
 };
 
 // Each stage C takes part in that the app has is doable; a class written for keel that could do
@@ -1987,13 +2094,29 @@ template <class AppStages, class Components, class Externals>
 struct StageOutcomes {
     using type = TypeList<>;  // AppStages void: a composition checked on its own
 };
+template <class S>
+concept isStage = requires { std::string_view{S::name}; };
+// The app's own list: each a stage, each once, at most 64. If not, the components aren't checked against it.
+template <class AppStages>
+struct AppStageOutcomes;
+template <class... As>
+struct AppStageOutcomes<TypeList<As...>> {
+    using type = Concat<TypeList<std::conditional_t<(sizeof...(As) > 64), TooManyStages<>, Passed>>,
+                        TypeList<std::conditional_t<!isStage<As>, NotAStage<As>,
+                                                    std::conditional_t<(CountIn<As, TypeList<As...>>::value > 1),
+                                                                       DuplicateStage<As>, Passed>>...>>;
+};
 template <class... As, class... Cs, class Externals>
 struct StageOutcomes<TypeList<As...>, TypeList<Cs...>, Externals> {
-    using type = Concat<typename StagesNotInApp<TypeList<As...>, TypeList<Cs...>>::type,
-                        typename StageOutcomesOf<Cs, TypeList<As...>>::type...>;
+    using Own = typename AppStageOutcomes<TypeList<As...>>::type;
+    using type = typename std::conditional_t<
+        allPassed<Own>,
+        std::type_identity<Concat<typename StagesNotInApp<TypeList<As...>, TypeList<Cs...>>::type,
+                                  typename StageOutcomesOf<Cs, TypeList<As...>>::type...>>,
+        std::type_identity<Own>>::type;
 };
 
-// choose()'s signature: `static selection choose(T&...)`, each T a reference.
+// choose()'s signature: `static selection choose(const T&...)`.
 template <class F, class Pick>
 struct ChooseSignature {
     static constexpr bool valid = false;
@@ -2001,7 +2124,8 @@ struct ChooseSignature {
 };
 template <class R, class... Ps, class Pick>
 struct ChooseSignature<R (*)(Ps...), Pick> {
-    static constexpr bool valid = std::is_same_v<R, Pick> && (std::is_lvalue_reference_v<Ps> && ...);
+    static constexpr bool valid =
+        std::is_same_v<R, Pick> && ((std::is_lvalue_reference_v<Ps> && std::is_const_v<std::remove_reference_t<Ps>>) && ...);
     using Reads = TypeList<std::remove_cvref_t<Ps>...>;
 };
 template <class R, class... Ps, class Pick>
@@ -2092,7 +2216,26 @@ template <class L, class Choices = typename L::Choices>
 struct ListingOutcomes;
 template <class L, class... Chs>
 struct ListingOutcomes<L, TypeList<Chs...>> {
+    template <std::size_t I>
+    static constexpr std::size_t earlier = [] {
+        constexpr bool same[] = {false, std::is_same_v<Chs, std::tuple_element_t<I, std::tuple<Chs...>>>...};
+        std::size_t n = 0;
+        for (std::size_t j = 0; j < I; ++j) n += same[j + 1] ? 1 : 0;
+        return n;
+    }();
+    template <class Ch, std::size_t I>
+    using Once = std::conditional_t<earlier<I> == 1, DuplicateComponent<Ch>,
+                                    std::conditional_t<optionCount<OptionsOf<Ch>> == 0, EmptyChoice<Ch>,
+                                                       std::conditional_t<(optionCount<OptionsOf<Ch>> > 64),
+                                                                          TooManyOptions<Ch>, Passed>>>;
+    template <class Indices>
+    struct Each;
+    template <std::size_t... Is>
+    struct Each<std::index_sequence<Is...>> {
+        using type = TypeList<Once<Chs, Is>...>;
+    };
     using type = Concat<TypeList<std::conditional_t<(listSize<typename L::BootEntries> > 1), BootListedTwice<>, Passed>>,
+                        typename Each<std::index_sequence_for<Chs...>>::type,
                         typename OptionOutcomes<Chs, typename L::Listed>::type...>;
 };
 template <class Info, class Choices>
@@ -2236,19 +2379,20 @@ public:
         thread_.join();
     }
 
-    // Runs task(arg) on the thread; the previous task has finished.
+    // Runs task(arg) on the thread, after the tasks posted before it.
     void post(void (*task)(void*), void* arg) noexcept {
         {
             const std::lock_guard lock(mutex_);
             task_ = task;
             arg_ = arg;
-            busy_ = true;
+            ++posted_;
         }
         changed_.notify_all();
     }
+    // Until every task posted so far has finished.
     void wait() noexcept {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [this] { return !busy_; });
+        changed_.wait(lock, [this] { return done_ == posted_; });
     }
     // Runs fn() on the thread and waits for it; fn doesn't throw.
     template <class Fn>
@@ -2268,7 +2412,7 @@ private:
             lock.unlock();
             task(arg);  // doesn't throw
             lock.lock();
-            busy_ = false;
+            ++done_;
             changed_.notify_all();
         }
     }
@@ -2277,7 +2421,8 @@ private:
     std::condition_variable changed_;
     void (*task_)(void*) = nullptr;
     void* arg_ = nullptr;
-    bool busy_ = false;
+    std::size_t posted_ = 0;
+    std::size_t done_ = 0;
     bool stopping_ = false;
     std::thread thread_;  // last: started once the rest is ready
 };
@@ -2314,10 +2459,6 @@ public:
                 if (steps_.waitsFor(i, j)) dependencies_[i].push_back(j);
             }
             tasks_[i] = Task{this, i};
-        }
-        for (std::size_t i = size_; i-- > 0;) {  // what a threaded step waits for, directly or not
-            if (steps_.where(i) == Where::local && feedsThreads_[i] == 0) continue;
-            for (std::size_t j : dependencies_[i]) feedsThreads_[j] = 1;
         }
     }
     Schedule(const Schedule&) = delete;
@@ -2395,10 +2536,8 @@ private:
             if (go) s.status_[task.i] = Status::running;
         }
         if (go) s.execute(task.i);
-        {
-            const std::lock_guard lock(s.mutex_);
-            ++s.finished_;
-        }
+        const std::lock_guard lock(s.mutex_);  // held while notifying: the Schedule ends once it sees finished_
+        ++s.finished_;
         s.changed_.notify_all();
     }
 
@@ -2419,20 +2558,17 @@ private:
             execute(next);
         }
     }
-    // With mutex_ held: the first ready step this thread may take, preferring one a threaded step
-    // waits for; more: one is still pending.
+    // With mutex_ held: the first ready step this thread may take, in construction order; more: one
+    // is still pending.
     std::size_t nextFor(bool calling, bool& more) const {
         more = false;
-        std::size_t first = size_;
         for (std::size_t i = 0; i < size_; ++i) {
             const Where w = steps_.where(i);
             if (w == Where::pinned || (w == Where::local && !calling) || status_[i] != Status::pending) continue;
             more = true;
-            if (!ready(i)) continue;
-            if (feedsThreads_[i] != 0) return i;
-            if (first == size_) first = i;
+            if (ready(i)) return i;
         }
-        return first;
+        return size_;
     }
 
     void execute(std::size_t i) {
@@ -2474,7 +2610,6 @@ private:
     Steps& steps_;
     const std::size_t size_;
     std::vector<std::vector<std::size_t>> dependencies_;  // constant: per step, earlier ones it waits for
-    std::vector<unsigned char> feedsThreads_ = std::vector<unsigned char>(size_, 0);  // constant after construction
     std::vector<std::thread> helpers_;                    // used by the calling thread only
 
     std::mutex mutex_;
@@ -2642,7 +2777,6 @@ class AppImpl<Expanded<TypeList<Cs...>, Repeated>, TypeList<Ss...>, Policy> {
     static_assert(Pol::known,
                   "keel: the third template argument of keel::app is an execution policy: keel::sequential, "
                   "keel::own_thread<...> or keel::parallel");
-    static_assert(sizeof...(Ss) <= 64, "keel: an app has at most 64 stages");
     using Outcomes =
         Concat<typename Checks::Outcomes, typename PolicyOutcomes<typename Pol::Pinned, typename Checks::Universe>::type>;
     static_assert(sizeof(Report<Outcomes>) > 0);
@@ -2860,8 +2994,11 @@ private:
                 bool failed) noexcept {
         const auto duration = std::chrono::steady_clock::now() - begin;
         const std::lock_guard lock(timingsMutex_);
-        if (timings_.size() == timings_.capacity()) return;  // reserved for every call: never reached
-        timings_.push_back(timing{name, s, stage, std::chrono::duration_cast<std::chrono::nanoseconds>(duration), failed});
+        try {  // reserved for one pass; keel::testing cycles may grow it
+            timings_.push_back(
+                timing{name, s, stage, std::chrono::duration_cast<std::chrono::nanoseconds>(duration), failed});
+        } catch (...) {  // std::bad_alloc: the entry is lost, the step isn't
+        }
     }
 
     // ---- Construction.
@@ -2883,7 +3020,7 @@ private:
     }
     template <class... Xs>
     void bindExternals([[maybe_unused]] Xs&... externals) {
-        if constexpr (std::is_same_v<TypeList<Xs...>, Externals>) (slot<Xs>().bind(externals), ...);
+        if constexpr (wellFormed && std::is_same_v<TypeList<Xs...>, Externals>) (slot<Xs>().bind(externals), ...);
     }
 
     template <class C>
@@ -2938,11 +3075,18 @@ private:
     }
     template <class T, class Array, std::size_t... Js>
     void fillAll([[maybe_unused]] Array& array, [[maybe_unused]] std::size_t& n, std::index_sequence<Js...>) {
-        (fillOne(array, n, builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()), ...);
+        for (auto provider : providerTable<T>(std::index_sequence<Js...>{})) {
+            if (T* p = provider(*this)) array[n++] = p;
+        }
     }
-    template <class Array, class T>
-    static void fillOne(Array& array, std::size_t& n, T* provider) noexcept {
-        if (provider != nullptr) array[n++] = provider;
+    // Per provider of T, in construction order: a function giving it as a T*, or nullptr if not built.
+    template <class T, std::size_t J>
+    static T* providerAt(AppImpl& app) noexcept {
+        return app.template builtAs<T, typename Info::template At<Info::template providersInOrder<T>[J]>>();
+    }
+    template <class T, std::size_t... Js>
+    static constexpr std::array<T* (*)(AppImpl&) noexcept, sizeof...(Js)> providerTable(std::index_sequence<Js...>) noexcept {
+        return {&providerAt<T, Js>...};
     }
 
     // The components of one construction stage: keel::boot<...> (bootOnly), or the rest: what's
@@ -3166,13 +3310,13 @@ private:
 
     template <class T, std::size_t... Js>
     T* builtProvider(std::index_sequence<Js...>) {
-        T* found = nullptr;
-        ((found = found != nullptr ? found : builtAs<T, typename Info::template At<Info::template providersInOrder<T>[Js]>>()),
-         ...);
-        return found;
+        for (auto provider : providerTable<T>(std::index_sequence<Js...>{})) {
+            if (T* p = provider(*this)) return p;
+        }
+        return nullptr;
     }
     template <class T, class C>
-    T* builtAs() {
+    T* builtAs() noexcept {
         if constexpr (convertsTo<C, T>()) {
             auto& s = slot<C>();
             if (s.built()) return static_cast<T*>(&s.get());
@@ -3190,9 +3334,12 @@ private:
         std::vector<TypeId> seen;
         referredBy(visit, seen, Sorted{});
     }
-    template <class Visit, class... Sorted_>
-    static void referredBy(Visit& visit, std::vector<TypeId>& seen, TypeList<Sorted_...>) {
-        (referredIn(visit, seen, EdgeEntries<Sorted_>{}), ...);
+    template <class Visit>
+    static void referredBy(Visit&, std::vector<TypeId>&, TypeList<>) {}
+    template <class Visit, class First, class... Rest>
+    static void referredBy(Visit& visit, std::vector<TypeId>& seen, TypeList<First, Rest...>) {
+        referredIn(visit, seen, EdgeEntries<First>{});
+        referredBy(visit, seen, TypeList<Rest...>{});
     }
     template <class Visit, class... Entries>
     static void referredIn(Visit& visit, std::vector<TypeId>& seen, TypeList<Entries...>) {
@@ -3212,9 +3359,14 @@ private:
     // Node n<i> is the i-th component of the composition; written in construction order (Ks).
     template <std::size_t... Ks>
     void dotNodes(std::string& out, const std::vector<std::string>& interfaces, std::index_sequence<Ks...>) const {
-        (dotNode<typename Info::template At<Info::order.index[Ks]>>(out, Info::order.index[Ks], Ks,
-                                                                    interfaces[Info::order.index[Ks]]),
-         ...);
+        using Write = void (*)(const AppImpl&, std::string&, const std::vector<std::string>&);
+        static constexpr Write writers[] = {&dotNodeAt<Ks>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Ks); ++k) writers[k](*this, out, interfaces);
+    }
+    template <std::size_t K>
+    static void dotNodeAt(const AppImpl& app, std::string& out, const std::vector<std::string>& interfaces) {
+        constexpr std::size_t i = Info::order.index[K];
+        app.template dotNode<typename Info::template At<i>>(out, i, K, interfaces[i]);
     }
     template <class C>
     void dotNode(std::string& out, std::size_t i, std::size_t k, std::string_view interfaces) const {
@@ -3240,7 +3392,9 @@ private:
     }
     template <class T, std::size_t... Js>
     static void dotInterfaces([[maybe_unused]] std::vector<std::string>& interfaces, std::index_sequence<Js...>) {
-        (dotInterface<T, Info::template providersInOrder<T>[Js]>(interfaces), ...);
+        using Write = void (*)(std::vector<std::string>&);
+        static constexpr Write writers[] = {&dotInterface<T, Info::template providersInOrder<T>[Js]>..., nullptr};
+        for (std::size_t j = 0; j < sizeof...(Js); ++j) writers[j](interfaces);
     }
     template <class T, std::size_t i>
     static void dotInterface(std::vector<std::string>& interfaces) {
@@ -3252,9 +3406,15 @@ private:
     }
     template <std::size_t... Ks>
     static void dotEdges(std::string& out, std::index_sequence<Ks...>) {
-        (dotEdgesOf<typename Info::template At<Info::order.index[Ks]>>(
-             out, Info::order.index[Ks], EdgeEntries<typename Info::template At<Info::order.index[Ks]>>{}),
-         ...);
+        using Write = void (*)(std::string&);
+        static constexpr Write writers[] = {&dotEdgesAt<Ks>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Ks); ++k) writers[k](out);
+    }
+    template <std::size_t K>
+    static void dotEdgesAt(std::string& out) {
+        constexpr std::size_t i = Info::order.index[K];
+        using C = typename Info::template At<i>;
+        dotEdgesOf<C>(out, i, EdgeEntries<C>{});
     }
     template <class C, class... Entries>
     static void dotEdgesOf([[maybe_unused]] std::string& out, [[maybe_unused]] std::size_t from, TypeList<Entries...>) {
@@ -3300,6 +3460,7 @@ struct StageAccess {
     static void up(App& a) {
         auto& impl = static_cast<typename App::Impl&>(a);
         constexpr std::size_t s = App::template stageIndex<S>;
+        if (impl.ran_) throw error("keel: testing::up after run(): an app's stages come up once");
         if (impl.level_ != s) {
             throw error(concat({"keel: testing::up<", typeName<S>(),
                                 ">(): stages come up one at a time, in the app's order; it isn't the next one"}));
@@ -3356,7 +3517,10 @@ private:
     }
     template <class... Cs>
     static constexpr std::size_t edgesTotal(detail::TypeList<Cs...>) {
-        return (std::size_t{0} + ... + edgeCount<Cs>());
+        constexpr std::size_t counts[] = {edgeCount<Cs>()..., 0};
+        std::size_t total = 0;
+        for (std::size_t c : counts) total += c;
+        return total;
     }
     template <std::size_t... Os>
     static constexpr std::string_view optionOf(std::size_t i, std::index_sequence<Os...>) {
@@ -3367,37 +3531,51 @@ private:
          ...);
         return out;
     }
-    template <std::size_t E, class C, class... Es>
-    static constexpr void addEdges(std::array<edge, E>& edges, std::size_t& n, std::size_t from,
-                                   const std::array<std::size_t, Info::size>& positionOfIndex, detail::TypeList<Es...>) {
-        (addEdgesOf<E, C, Es>(edges, n, from, positionOfIndex), ...);
-    }
-    template <std::size_t E, class C, class Entry>
-    static constexpr void addEdgesOf(std::array<edge, E>& edges, std::size_t& n, std::size_t from,
-                                     const std::array<std::size_t, Info::size>& positionOfIndex) {
+    static constexpr std::array<std::size_t, Info::size> positionOfIndex = [] {
+        std::array<std::size_t, Info::size> out{};
+        for (std::size_t k = 0; k < Info::size; ++k) out[Info::order.index[k]] = k;
+        return out;
+    }();
+    template <class C, class Entry, std::size_t M>
+    static constexpr void addEdgesOf(std::array<edge, M>& edges, std::size_t& n) {
         const typename Info::Row row = Info::template edgesOf<C, Entry>();
         for (std::size_t j = 0; j < Info::size; ++j) {
-            if (row[j]) edges[n++] = edge{from, positionOfIndex[j], detail::edgeKindOf(detail::Split<Entry>::use)};
+            if (row[j]) {
+                edges[n++] = edge{positionOfIndex[Info::template index<C>], positionOfIndex[j],
+                                  detail::edgeKindOf(detail::Split<Entry>::use)};
+            }
         }
     }
-    template <std::size_t E, class C>
-    static constexpr void addNode(graph<Info::size, E>& g, std::size_t& n, std::size_t k,
-                                  const std::array<std::size_t, Info::size>& positionOfIndex) {
-        constexpr std::size_t i = Info::template index<C>;
-        g.nodes[k] = node{detail::typeName<C>(), Info::boot[i] && !Info::external[i], Info::external[i],
-                          optionOf(i, std::make_index_sequence<Info::choiceCount>{})};
-        if constexpr (!Info::Places::template external<C>) {
-            addEdges<E, C>(g.edges, n, k, positionOfIndex, detail::EntriesOf<C>{});
+    template <class C, class... Es>
+    static constexpr auto edgesOfNode(detail::TypeList<Es...>) {
+        std::array<edge, edgeCount<C>()> out{};
+        std::size_t n = 0;
+        (addEdgesOf<C, Es>(out, n), ...);  // a component's own entries: a short list
+        return out;
+    }
+    // Per component, a constant of its own: each gets its own constexpr step budget.
+    template <class C>
+    static constexpr auto nodeEdges = [] {
+        if constexpr (Info::Places::template external<C>) {
+            return std::array<edge, 0>{};
+        } else {
+            return edgesOfNode<C>(detail::EntriesOf<C>{});
         }
+    }();
+    template <std::size_t E, class C>
+    static constexpr void addNode(graph<Info::size, E>& g, std::size_t& n) {
+        constexpr std::size_t i = Info::template index<C>;
+        g.nodes[positionOfIndex[i]] = node{detail::typeName<C>(), Info::boot[i] && !Info::external[i],
+                                           Info::external[i], optionOf(i, std::make_index_sequence<Info::choiceCount>{})};
+        for (const edge& e : nodeEdges<C>) g.edges[n++] = e;
     }
     template <std::size_t E, class... Cs>
     static constexpr graph<Info::size, E> build(detail::TypeList<Cs...>) {
         graph<Info::size, E> g{};
-        std::array<std::size_t, Info::size> positionOfIndex{};
-        for (std::size_t k = 0; k < Info::size; ++k) positionOfIndex[Info::order.index[k]] = k;
-        std::size_t k = 0;
         std::size_t n = 0;
-        ((addNode<E, Cs>(g, n, k, positionOfIndex), ++k), ...);
+        using Add = void (*)(graph<Info::size, E>&, std::size_t&);
+        constexpr Add adders[] = {&addNode<E, Cs>..., nullptr};
+        for (std::size_t k = 0; k < sizeof...(Cs); ++k) adders[k](g, n);
         return g;
     }
 
@@ -3496,13 +3674,28 @@ struct fixed_string {
     constexpr std::string_view view() const noexcept { return {text, N - 1}; }
 };
 
+namespace detail {
+template <class T>
+struct NamedDependencies {
+    using type = uses<>;
+};
+template <class T>
+    requires requires { typename T::dependencies; }
+struct NamedDependencies<T> {
+    using type = typename T::dependencies;
+};
+}  // namespace detail
+
 /// A distinct type per instance of T. T declares its dependencies and has a constructor
-/// `T(dependencies d, std::string_view instance)`, e.g. to read its own section of a configuration.
+/// `T(dependencies d, std::string_view instance)`; without it, keel reports ConstructorMismatch.
 template <class T, fixed_string Name>
 class named : public T {
 public:
     static constexpr std::string_view instance = Name.view();
-    explicit named(typename T::dependencies d) : T(d, instance) {}
+    using dependencies = typename detail::NamedDependencies<T>::type;
+    explicit named(dependencies d)
+        requires std::is_constructible_v<T, dependencies, std::string_view>
+        : T(d, instance) {}
 };
 
 }  // namespace keel

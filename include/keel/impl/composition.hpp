@@ -187,18 +187,22 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         }
         return false;
     }();
-    // The first choice an option of which holds a provider of T (void if none): named in diagnostics.
-    template <class T>
+    // The choice named in diagnostics: one an option of which holds a provider of T, preferring one
+    // the user (index; size for the root) isn't inside, whose picks can leave the user without T.
+    template <class T, std::size_t user = size>
     static constexpr std::size_t choiceIndexOf = [] {
+        std::size_t first = choiceCount;
         for (std::size_t k = 0; k < choiceCount; ++k) {
             for (std::size_t i = 0; i < size; ++i) {
-                if (providers<T>[i] && !always[i] && masks[i][k] != 0) return k;
+                if (!providers<T>[i] || always[i] || masks[i][k] == 0) continue;
+                if (user == size || masks[user][k] == 0) return k;
+                if (first == choiceCount) first = k;
             }
         }
-        return choiceCount;
+        return first;
     }();
-    template <class T>
-    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T>>;
+    template <class T, std::size_t user = size>
+    using ChoiceOf = AtOrVoid<typename Places::Choices, choiceIndexOf<T, user>>;
     // A boot component may only use boot components.
     template <class T>
     static constexpr bool outsideBoot = [] {
@@ -284,7 +288,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         } else if constexpr (resolution<T, index<C>> == Resolution::ambiguous) {
             return Outcome<AmbiguousDependency<C, T, Providers<T>>>{};
         } else if constexpr (resolution<T, index<C>> == Resolution::partial && use == Use::required) {
-            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T, index<C>>>>{};
         } else {
             return Outcome<Passed>{};
         }
@@ -302,7 +306,7 @@ struct Composition<TypeList<Cs...>, PlacesT> {
         } else if constexpr (use == Use::all && providerCount<T> == 0) {
             return Outcome<MissingProvider<C, T>>{};
         } else if constexpr (use == Use::all && !isProvider<T, C> && !boundsFor(providers<T>, index<C>).sure) {
-            return Outcome<NotInEveryRun<C, T, ChoiceOf<T>>>{};
+            return Outcome<NotInEveryRun<C, T, ChoiceOf<T, index<C>>>>{};
         } else {
             return Outcome<Passed>{};  // absent and optional or ordering only, or a collection
         }

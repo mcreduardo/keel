@@ -228,7 +228,7 @@ TEST(a_component_that_provides_itself_can_be_replaced_by_a_subclass) {
 }
 
 // ---------------------------------------------------------------------------
-// A larger app: 150 components with up to 5 dependencies each, listed backwards. Part<0>
+// A larger app: 300 components with up to 5 dependencies each, listed backwards. Part<0>
 // provides an interface that every other part orders after, and every part provides another
 // one, which Census lists with keel::all.
 
@@ -243,7 +243,7 @@ struct Counted {
     virtual int number() const = 0;
 };
 
-constexpr int appSize = 150;
+constexpr int appSize = 300;
 
 template <int N>
 class Part;
