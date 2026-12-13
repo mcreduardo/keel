@@ -5,7 +5,7 @@ All notable changes to keel are listed here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0, a new minor version
 may change the API.
 
-## 0.3.0 – Unreleased
+## 0.3.0 – 2026-12-13
 
 A new API. Components are plain classes: no base class, no getters, no hooks to override.
 Every public name is lowercase. Nothing of the 0.2 API remains; the porting notes below map
