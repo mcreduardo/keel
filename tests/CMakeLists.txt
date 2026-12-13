@@ -23,9 +23,12 @@ if(MSVC)
 else()
     target_compile_options(keel_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+# The 300-component test fits the default constexpr limits of GCC and Clang 17+; MSVC and older
+# Clang need more steps.
 if(MSVC)
-    # The 300-component test needs more constexpr evaluation steps than MSVC's default.
-    target_compile_options(keel_tests PRIVATE /constexpr:steps1000000)
+    target_compile_options(keel_tests PRIVATE /constexpr:steps10000000)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+    target_compile_options(keel_tests PRIVATE -fconstexpr-steps=10000000)
 endif()
 add_test(NAME keel_tests COMMAND keel_tests)
 # The threaded tests wait for each other with timeouts of 5 s; a hang must not stall ctest.
@@ -228,9 +231,9 @@ keel_compile_fail(ambiguous_option_and_main "AmbiguousDependency<Repository, ?Ca
 keel_compile_fail(after_ambiguous_option_and_main "AmbiguousDependency<Flusher, ?Cache, ?keel::detail::TypeList<MemoryCache, ?RedisCache ?> ?>")
 
 # Stages, the app and its policy.
-keel_compile_fail(stage_not_in_app "StageNotInApp<home, ?keel::detail::TypeList<Arm> ?>")
+keel_compile_fail(stage_not_in_app "StageNotInApp<homing, ?keel::detail::TypeList<Arm> ?>")
 keel_compile_fail(cannot_do_stage "CannotDoStage<Server, ?keel::start_stop>")
-keel_compile_fail(down_not_noexcept "CannotDoStage<Arm, ?home>")
+keel_compile_fail(down_not_noexcept "CannotDoStage<Arm, ?homing>")
 keel_compile_fail(duplicate_stage "DuplicateStage<keel::start_stop>")
 keel_compile_fail(not_a_stage "NotAStage<Config>")
 keel_compile_fail(nested_choice "MisplacedChoice<Inner>")

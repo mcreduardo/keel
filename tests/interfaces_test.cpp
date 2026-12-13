@@ -147,7 +147,7 @@ TEST(a_test_hands_a_fake_for_an_interface) {
         std::string describe() const override { return "fake"; }
     } fake;
     events.clear();
-    Service service({fake});
+    Service service(Service::dependencies{fake});  // named: GCC 11 finds ({x}) ambiguous
     CHECK(service.storage() == &fake);
     CHECK(events.back() == "init Service, using fake");
 }

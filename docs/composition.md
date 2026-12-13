@@ -232,8 +232,8 @@ time. See [Inspecting and testing](inspection-and-testing.md#the-composition-as-
 ## Large compositions
 
 The construction order is computed at compile time, in O(n²) for n components. An app of
-300 components compiles and runs within Clang's default limits, including
-`Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers (keel's tests
-compose 300). MSVC's default constexpr step
-limit is about ten times lower than Clang's, so compositions of around a hundred components
-or more will likely need `/constexpr:steps1000000` there (keel's own tests set it).
+300 components compiles and runs within the default limits of GCC and of Clang 17 or newer,
+including `Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers (keel's
+tests compose 300). Older Clang needs `-fconstexpr-steps=10000000` at that size. MSVC's default
+constexpr step limit is about ten times lower: compositions of around a hundred components or
+more need `/constexpr:steps10000000` (keel's own tests set both).

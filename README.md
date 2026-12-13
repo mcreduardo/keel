@@ -90,7 +90,7 @@ hello.cpp:38:11: note: in instantiation of template class 'keel::app<keel::compo
 `MissingDependency<Greeter, Config>`: Greeter needs Config. The requirement names the
 types, and the last note is your line. Call `d.get<Database>()` in `Greeter` without
 declaring it, and that doesn't compile either. A test constructs `Greeter` without keel:
-`Greeter g({fakeConfig});`. The [getting started guide](docs/getting-started.md) walks
+`Greeter g(Greeter::dependencies{fakeConfig});`. The [getting started guide](docs/getting-started.md) walks
 through a larger program, and [a whole application](docs/walkthrough.md) puts the features
 together.
 
@@ -207,10 +207,10 @@ top; the CMake build compiles all of them and runs them as tests.
   Release), plus Debug builds with AddressSanitizer + UndefinedBehaviorSanitizer and with
   ThreadSanitizer (Clang 18, Ubuntu 24.04); see [the workflow](.github/workflows/ci.yml).
 - CMake 3.21 or newer to build the tests or use the CMake target.
-- With Clang's default limits, an app of 300 components compiles and runs, including
-  `result()`, `to_dot()` and a `keel::all<I>` of 300 providers. MSVC's default constexpr
-  step limit is about ten times lower than Clang's, so large compositions (around a hundred
-  components or more) will likely need `/constexpr:steps1000000` there. More in
+- With the default limits of GCC and of Clang 17 or newer, an app of 300 components compiles
+  and runs, including `result()`, `to_dot()` and a `keel::all<I>` of 300 providers. Older
+  Clang needs `-fconstexpr-steps=10000000` at that size, and MSVC needs
+  `/constexpr:steps10000000` from around a hundred components. More in
   [platform notes](docs/reference.md#requirements-and-platform-notes).
 - On MSVC, most of keel's compile errors show the real types, as on GCC and Clang. A few
   (around bundles and `run(&C::f)` targets) may still show a type as an internal name.

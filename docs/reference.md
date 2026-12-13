@@ -283,11 +283,14 @@ a constructor `T(dependencies d, std::string_view instance)`; without it, the er
   Clang 15 and 21 (Linux), Apple clang and MSVC; see the README's Requirements.
 - **Threads.** The CMake target `keel::keel` links `Threads::Threads`. Copying the header
   without CMake, compile and link with `-pthread` on Linux.
-- **Large compositions.** The construction order is computed at compile time. With Clang's
-  default limits, an app of 300 components compiles and runs, including
-  `Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers. MSVC's default constexpr
-  step limit is about ten times lower than Clang's, so compositions of around a hundred
-  components or more will likely need `/constexpr:steps1000000` there.
+- **Large compositions.** The construction order is computed at compile time. With the default
+  limits of GCC and of Clang 17 or newer, an app of 300 components compiles and runs, including
+  `Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers. Older Clang needs
+  `-fconstexpr-steps=10000000` at that size. MSVC's default constexpr step limit is about ten
+  times lower: compositions of around a hundred components or more need
+  `/constexpr:steps10000000` (keel's tests set both).
+- **GCC 11 and one-entry dependencies.** GCC 11 finds `C c({x});` ambiguous when
+  `keel::uses<...>` has a single entry; write `C c(C::dependencies{x});`.
 - **Names differ by compiler.** `keel::type_name<T>()`, `init_order()`,
   `timing::component`, `node::name`, `to_dot()` and error messages use the type name as the
   compiler spells it: anonymous namespaces, template arguments and spacing vary between

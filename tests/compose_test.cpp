@@ -139,7 +139,7 @@ TEST(the_app_finds_a_component_or_returns_nullptr) {
 TEST(a_component_is_constructed_without_an_app_from_its_dependencies) {
     events.clear();
     Config config;
-    Logger logger({config});
+    Logger logger(Logger::dependencies{config});  // named: GCC 11 finds ({x}) ambiguous
     Server server({config, logger});
     CHECK(server.logger() == &logger);
     CHECK(logger.prefix() == "[default]");

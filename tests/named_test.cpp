@@ -57,6 +57,6 @@ TEST(named_instances_are_distinct_components) {
 
 TEST(a_named_instance_is_constructed_in_a_test_like_any_component) {
     Config config;
-    GpsUart uart({config});
+    GpsUart uart(GpsUart::dependencies{config});  // named: GCC 11 finds ({x}) ambiguous
     CHECK(uart.port == "/dev/ttyS0");
 }
