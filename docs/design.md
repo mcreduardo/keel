@@ -104,7 +104,8 @@ breaks them, at compile time wherever possible.
    get a compile error (`UndeclaredProvider`), not a silent miss.
 
 5. **Order is derived, never written.** Construction, stages and destruction follow the
-   dependency graph. The order you list components in only breaks ties.
+   dependency graph. The order you list components in only breaks ties (the earliest listed
+   component that is ready goes first).
    *Enforced:* reordering the list can't break an order you declared (it only changes the
    order of components with no declared order between them), and a cycle doesn't compile;
    the error names the components on it.

@@ -81,8 +81,9 @@ the calling thread included*. So:
   unrelated components use from their constructors can be called from two threads at
   once. So can any other state they share (globals, singletons in libraries).
 - **Order between unrelated components isn't fixed.** Components with no dependency path
-  between them may run in a different order than with `sequential`. `init_order()` stays
-  the dependency order; `timings()` shows the order in which the steps finished.
+  between them may run in a different order than with `sequential`. The calling thread
+  still takes its own steps in construction order. `init_order()` stays the dependency
+  order; `timings()` shows the order in which the steps finished.
 - **A stage's `up` must return.** For work that runs until shutdown, start your own thread
   in `start()` and join it in `stop()`
   ([Patterns](patterns.md#work-that-runs-until-shutdown)). Joining there also keeps that

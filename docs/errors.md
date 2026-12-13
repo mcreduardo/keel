@@ -55,7 +55,8 @@ using A = App<Core, Diagnostics>;  // DuplicateComponent<Logger>
 
 Fix: list it once. For overlapping groups, make the shared part its own bundle. For two
 instances of one class, give each its own type
-([Patterns](patterns.md#several-instances-of-the-same-class)).
+([Patterns](patterns.md#several-instances-of-the-same-class)). A choice listed twice is
+`DuplicateComponent<Choice>` too.
 
 **`AbstractComponent<T>`** (3). `T` has a pure virtual function, so it can't be created.
 
@@ -81,9 +82,10 @@ Fix: list it once.
 **`WrongDeclaration<C, Expected>`** (11). One of `C`'s nested aliases has the wrong kind:
 `dependencies` must be a `keel::uses<...>`, `ordering` a `keel::after<...>`, `provides` a
 `keel::implements<...>`, `lifecycle` a `keel::stages<...>`. `Expected` is the kind it
-needs, shown empty (`keel::uses<>`, `keel::after<>`, ...). A specialization of a trait
-(`keel::dependencies<C>`, `keel::ordering<C>`, `keel::provides<C>`, `keel::lifecycle<C>`)
-must derive from the matching kind.
+needs, shown empty (`keel::uses<>`, `keel::after<>`, ...). The alias names the kind itself,
+not a class derived from it. A specialization of a trait (`keel::dependencies<C>`,
+`keel::ordering<C>`, `keel::provides<C>`, `keel::lifecycle<C>`) is the other way round: it
+derives from the matching kind.
 
 ```cpp
 struct Server {
@@ -92,9 +94,10 @@ struct Server {
 ```
 
 Fix: use the kind the alias takes. What a class uses goes in `dependencies`, what it is in
-`provides`.
+`provides`. For a class derived from a kind (`struct MyUses : keel::uses<Config> {}`), name
+the kind instead: `using dependencies = keel::uses<Config>;`.
 
-**`PrivateDeclaration<C>`**. `C` declares `dependencies`, `ordering`, `provides` or
+**`PrivateDeclaration<C>`** (45). `C` declares `dependencies`, `ordering`, `provides` or
 `lifecycle` where keel can't read it: private or protected, the default in a `class`.
 
 ```cpp
@@ -129,6 +132,10 @@ Fix: take `dependencies`, and read the dependencies from it. For a class with no
 declarations, `Dependencies` is `keel::dependencies<C>`: add a default constructor, or
 declare what the constructor needs.
 
+`keel::named<T, "name">` needs `T(dependencies d, std::string_view instance)` (with
+`keel::uses<>` as `dependencies` if `T` declares none). Without it, the error is
+`ConstructorMismatch<keel::named<T, ...>, ...>`. Fix: add that constructor to `T`.
+
 **`ThrowingDestructor<C>`** (42). `C`'s destructor may throw (`noexcept(false)`, or a member's
 destructor that may). keel destroys components during unwinding, so a destructor must not
 throw. Fix: handle the failure inside; remove `noexcept(false)`.
@@ -158,6 +165,8 @@ isn't a dependency:
   may be empty.
 - another keel declaration (`keel::implements<...>`, `keel::stages<...>`, ...). Fix: give it
   its own alias.
+- a `keel::choice<...>`. A choice is never constructed. Fix: depend on what its options
+  provide (`Storage`, not `StorageChoice`).
 - a type no dependency can name: `T` in `T`, `keel::optional<T>` and `keel::all<T>` must be
   a class type, not a reference, not `const` or `volatile`. Fix: name the plain class, e.g.
   `keel::optional<Metrics>`. The constructor decides what it keeps as `const`.
@@ -170,7 +179,9 @@ struct Server {
 ```
 
 **`OrderingInUses<C, keel::after<T>>`** (17). `C` lists `keel::after<...>` inside its
-`keel::uses<...>`. Fix: move it to `using ordering = keel::after<...>;`.
+`keel::uses<...>`. It is reported where `C` is composed (or checked with `is_valid`,
+`require_valid` or `keel::component<C>`); a class that is never composed gets no error. Fix:
+move it to `using ordering = keel::after<...>;`.
 
 ### Dependencies
 
@@ -328,7 +339,7 @@ components' lifecycles. The same applies to `keel::is_valid` and `keel::require_
 whose lifecycle defaults to `keel::stages<keel::start_stop>`.
 
 **`CannotDoStage<C, S>`** (20). `C` takes part in `S`, and `S::up(c)` or `S::down(c)` doesn't
-compile for it.
+compile for it, or `S::down(c)` isn't `noexcept`.
 
 ```cpp
 struct Server {
@@ -339,9 +350,9 @@ struct Server {
 ```
 
 Fix: give `C` what the stage calls (`keel::start_stop` needs `void start()` and
-`void stop() noexcept`), or remove the stage from its lifecycle. A stage written with
-`requires` clauses (see [Lifecycle](lifecycle.md#writing-a-stage)) gets this error instead
-of one inside its `up`.
+`void stop() noexcept`), or remove the stage from its lifecycle. For a stage of your own,
+declare its `down` `noexcept`. A stage written with `requires` clauses (see
+[Lifecycle](lifecycle.md#writing-a-stage)) gets this error instead of one inside its `up`.
 
 **`UndeclaredLifecycle<C, S>`** (41). `C` is written for keel (it declares `dependencies`,
 `ordering` or `provides`) and could do `S`, one of the app's stages (it has `start()` and
@@ -359,7 +370,28 @@ struct Server {
 Fix: `using lifecycle = keel::stages<S>;`, or `using lifecycle = keel::stages<>;` if the
 functions aren't for keel.
 
-An app has at most 64 stages (a `static_assert`).
+**`DuplicateStage<S>`** (47). The app's `keel::stages<...>` lists `S` more than once.
+
+```cpp
+using A = keel::app<keel::composition<Server>, keel::stages<keel::start_stop, keel::start_stop>>;
+// DuplicateStage<keel::start_stop>
+```
+
+Fix: list each stage once.
+
+**`NotAStage<S>`** (48). A type in the app's `keel::stages<...>` isn't a stage: it has no
+`static constexpr std::string_view name`.
+
+```cpp
+using A = keel::app<keel::composition<Logger>, keel::stages<keel::start_stop, Logger>>;  // NotAStage<Logger>
+```
+
+Fix: list stages only; a stage has a `name`, a static `up(c)` and a static `noexcept`
+`down(c)` ([Writing a stage](lifecycle.md#writing-a-stage)).
+
+**`TooManyStages<>`**. The app lists more than 64 stages. Fix: use fewer stages.
+
+`keel::is_valid` and `keel::require_valid` check the stages of the lifecycle they are given.
 
 ### The app's template arguments and constructor
 
@@ -435,7 +467,8 @@ component in one `keel::boot<...>`.
 
 **`BadChoose<Choice>`** (33). `Choice` has no usable `static selection choose(const T&...)`:
 missing, not static, a template, overloaded, returning something other than `selection`,
-or with a parameter that isn't a reference.
+or with a parameter that isn't a `const` reference (`Config&` is rejected too: `choose()`
+only reads).
 
 ```cpp
 struct StorageChoice : keel::choice<DiskStorage, MemoryStorage> {
@@ -454,6 +487,31 @@ Fix: list `T` (or its provider) in `keel::boot<...>`.
 **`InvalidOption<Choice, Option>`** (35). An option is listed twice, or is itself a
 `keel::choice`, a `keel::boot<...>` or a `keel::external<T>`. Fix: an option is a
 component, a `keel::bundle<...>` of components, or `keel::none`, each listed once.
+
+**`MisplacedChoice<Choice>`** (46). `Choice` is in a place where keel doesn't make choices:
+inside an option of another choice (choices don't nest), in `keel::boot<...>`, or it
+doesn't derive from `keel::choice<...>` publicly.
+
+```cpp
+struct StorageChoice : keel::choice<DiskStorage, MemoryStorage> {
+    static selection choose(const Config&);
+};
+struct StorageOrNone : keel::choice<keel::bundle<StorageChoice>, keel::none> {
+    static selection choose(const Config&);
+};
+using A = App<keel::boot<Config>, StorageOrNone>;  // MisplacedChoice<StorageChoice>
+```
+
+Fix: list the choice in the composition, or in a `keel::bundle<...>` listed there, and
+derive from `keel::choice<...>` publicly. For a decision that depends on another one, make
+a single choice whose options are the combinations, with a `choose()` that reads both
+settings.
+
+**`EmptyChoice<Choice>`** (49). `Choice` derives from `keel::choice<>`: it has no options.
+Fix: list at least one; `keel::none` is the option of building nothing.
+
+**`TooManyOptions<Choice>`**. `Choice` has more than 64 options. Fix: use fewer options;
+split the decision into independent choices if it is really several.
 
 **`ListedAndOption<Choice, C>`** (36). `C` is in an option of `Choice` and also in the main list
 or `keel::boot<...>`, where it is always built. Fix: keep one: in the option if it should
@@ -525,6 +583,7 @@ thrown for:
 | the root asks for a component of an option that wasn't picked | `keel: get<Tls>(): not part of this run (it is in an option that wasn't picked)` |
 | `run()` a second time (also after a failed one), or while a stage is up through `keel::testing` | `keel: run() can be called once per app, with no stage up` |
 | `keel::testing::up<S>` when `S` isn't the app's next stage | `keel: testing::up<Home>(): stages come up one at a time, in the app's order; it isn't the next one` |
+| `keel::testing::up<S>` after `run()` | `keel: testing::up after run(): an app's stages come up once` |
 | `keel::testing::down<S>` when `S` isn't the last stage up | `keel: testing::down<Home>(): stages go down one at a time, in reverse order; it isn't the last one up` |
 
 No dependency problem is left to startup: which option a choice picks is up to its

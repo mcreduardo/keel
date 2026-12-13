@@ -111,15 +111,22 @@ a build-time composition would list. The complete program is
 
 ### `keel::choice<Options...>`
 
-- A class that derives from `keel::choice<Options...>`, listed in the composition like a
-  component (or inside a bundle). It is not a component: keel never constructs it.
+- A class that derives publicly from `keel::choice<Options...>`, listed in the composition
+  like a component (or inside a bundle listed there). It is not a component: keel never
+  constructs it, and nothing can depend on it (`InvalidDependency`); depend on what its
+  options provide. Listed twice, it is `DuplicateComponent`.
+- **Choices don't nest.** A choice inside an option of another choice, or in
+  `keel::boot<...>`, is `MisplacedChoice`. For a decision that depends on another, make one
+  choice whose options are the combinations.
 - Each option is a component, a `keel::bundle<...>` of components, or `keel::none`
   (nothing). Each option is listed once, and a choice, a `keel::boot<...>` or a
-  `keel::external<T>` can't be one (`InvalidOption`).
+  `keel::external<T>` can't be one (`InvalidOption`). A choice has at least one option
+  (`EmptyChoice`) and at most 64 (`TooManyOptions`).
 - It defines one `static selection choose(const T&...)`: static, not a template, not
-  overloaded, returning `selection` (`BadChoose`). Its parameters are what the decision
-  reads; each must be a boot component, an external, or an interface exactly one of them
-  provides (`ChooseReadsOutsideBoot`). A `choose()` with no parameters reads nothing.
+  overloaded, returning `selection`, each parameter a `const` reference (`BadChoose`). Its
+  parameters are what the decision reads; each must be a boot component, an external, or an
+  interface exactly one of them provides (`ChooseReadsOutsideBoot`). A `choose()` with no
+  parameters reads nothing.
 - `select<Option>()` makes the `selection`, for an option exactly as listed (the bundle, not
   one of its members); another type is a `static_assert`. A value that matches no option is
   the place to throw, with your own message.

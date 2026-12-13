@@ -29,7 +29,7 @@ each part.
   them; the dependencies are usable in both.
 - **Ordering has its own declaration.** `keel::After<T>` in the dependency list becomes
   `using ordering = keel::after<T>;` (entries `T` and `keel::all<I>`). `keel::after<...>`
-  inside `keel::uses<...>` is a `static_assert`.
+  inside `keel::uses<...>` is `OrderingInUses<C, keel::after<...>>` where `C` is composed.
 - **Interfaces.** `public keel::Provides<I>` becomes `using provides = keel::implements<I...>;`;
   the class must still derive from each `I` publicly, now checked for every composed
   component (`NotDerivedFromInterface`), whether or not anything refers to `I`.
@@ -77,7 +77,25 @@ each part.
 - The diagnostics keep their CamelCase names. Removed: `InaccessibleBase`,
   `MixedProviders`, `OnlyConditionalProviders`, `RequiredConditional`,
   `AlternativeNotConditional`, `ProvidesAndAlternative`, `RunTargetConditional`.
-- `examples/compile_errors.cpp` has 44 cases, renumbered.
+- `examples/compile_errors.cpp` has 49 cases, renumbered.
+- Ties in the construction order: the earliest listed component that is ready goes first
+  (deterministic, but not the order of the list). Under `own_thread` and `parallel`, the
+  calling thread takes its steps in construction order.
+- A nested `dependencies`, `ordering`, `provides` or `lifecycle` alias must be the kind
+  itself, not a class derived from it (`WrongDeclaration`); deriving is for the traits.
+- `CannotDoStage` also covers a stage whose `down` isn't `noexcept`.
+- `BadChoose`: each parameter of `choose()` must be a `const` reference.
+- A dependency on a choice (`keel::uses<Choice>`, `keel::optional<Choice>`,
+  `keel::after<Choice>`) is `InvalidDependency`; a choice listed twice is
+  `DuplicateComponent<Choice>`.
+- `keel::named<T, "name">` without `T(dependencies, std::string_view)` is
+  `ConstructorMismatch<keel::named<T, ...>, ...>` (and `is_valid` is false); a `T` without
+  a `dependencies` alias takes `keel::uses<>`.
+- More than 64 stages is `TooManyStages<>`, part of the checks (`is_valid` sees it); more
+  than 64 options is `TooManyOptions<Choice>`. Both were unnamed `static_assert`s.
+- `timings()` reserves room for one pass through every step; up and down cycles through
+  `keel::testing` may grow it, so a span from an earlier call may be invalidated.
+- `keel::testing::up<S>` after `run()` throws `keel::error`.
 
 ### Added
 
@@ -101,7 +119,9 @@ each part.
   `DuplicateDependency`, `StageNotInApp`, `CannotDoStage`, `UndeclaredLifecycle`,
   `OwnThreadNotComposed`, `ExternalsMismatch`, `NotInEveryRun`, `BootDependsOnMain`,
   `BootNotNeeded`, `BootListedTwice`, `BadChoose`, `ChooseReadsOutsideBoot`,
-  `InvalidOption`, `ListedAndOption`, `RunTargetNotInEveryRun`.
+  `InvalidOption`, `ListedAndOption`, `RunTargetNotInEveryRun`, `MisplacedChoice` (a choice
+  in an option, in `keel::boot<...>`, or derived from non-publicly: choices don't nest),
+  `EmptyChoice`, `TooManyOptions`, `DuplicateStage`, `NotAStage`, `TooManyStages`.
 - Examples `stages.cpp` and `named.cpp`.
 
 ### Porting from 0.2

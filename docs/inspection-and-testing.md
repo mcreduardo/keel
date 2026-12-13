@@ -137,11 +137,13 @@ up        HttpServer start_stop  0.011 ms
 - An `up` that threw has `failed` set, followed by the rollback's steps. A constructor that
   threw leaves no app to ask.
 - A choice's `choose()` isn't timed, and an option that wasn't picked has no entries.
-- Recording is always on and never allocates once the app's constructor has reserved room
-  for every step.
+- Recording is always on. The app's constructor reserves room for one pass through every
+  step, so `run` doesn't allocate for it. Bringing stages up and down again with
+  `keel::testing` may grow it, which allocates.
 - The span holds the entries recorded when you called `timings()`; call it again later for
-  more. Call it from the thread that drives the app. With `keel::run`, read it inside `fn`,
-  which runs before the stages go down.
+  more. A `keel::testing` step after that call may invalidate the span: call `timings()`
+  again rather than keep it. Call it from the thread that drives the app. With `keel::run`,
+  read it inside `fn`, which runs before the stages go down.
 
 ### The dependency graph
 
@@ -240,6 +242,8 @@ TEST(Cell, HomesWithoutStarting) {
 - **Stack order is a precondition.** `up<S>` needs `S` to be the app's next stage, `down<S>`
   the last one up; otherwise they throw `keel::error`. A stage that isn't one of the app's
   is a `static_assert`.
+- **Not after `run()`.** An app's stages come up once through `run`: `up<S>` after `run()`
+  throws `keel::error`.
 - **Strong guarantee:** if `up<S>` throws, the components that finished `S` are brought
   down for it first, so the app is as it was before the call.
 - The app's destructor brings down whatever is still up.

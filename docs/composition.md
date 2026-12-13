@@ -35,9 +35,10 @@ dependency graph:
   `optional<T>` and `after<T>` when `T` is composed, every provider of an `all<I>` (or
   `optional<all<I>>`, `after<all<I>>`), including every option that may provide it.
   Externals and `keel::boot<...>` come first.
-- **Components that don't depend on each other keep the order of the list.** With the
-  default policy, the order is fully determined by the graph and the list, and the same on
-  every run.
+- **Ties are broken by the list.** The earliest listed component that is ready
+  (everything it depends on is placed) goes next. That isn't the order of the list:
+  in `composition<A, B, C>` where `A` uses `C`, the order is `B C A`. The order is fully
+  determined by the graph and the list, and the same on every run.
 
 Construction follows the order; each stage comes up in it; stages go down and components
 are destroyed in reverse.
@@ -230,7 +231,9 @@ time. See [Inspecting and testing](inspection-and-testing.md#the-composition-as-
 
 ## Large compositions
 
-The construction order is computed at compile time, in O(n²) for n components. keel's tests
-compose 150 components within Clang's default limits. MSVC's default constexpr step limit
-is about ten times lower than Clang's, so compositions of around a hundred components or
-more will likely need `/constexpr:steps1000000` there (keel's own tests set it).
+The construction order is computed at compile time, in O(n²) for n components. An app of
+300 components compiles and runs within Clang's default limits, including
+`Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers (keel's tests
+compose 300). MSVC's default constexpr step
+limit is about ten times lower than Clang's, so compositions of around a hundred components
+or more will likely need `/constexpr:steps1000000` there (keel's own tests set it).

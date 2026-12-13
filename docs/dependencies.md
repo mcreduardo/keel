@@ -64,8 +64,12 @@ private:
   in order: `T&` for `T`, `T*` for `optional<T>`, `std::span<I* const>` for `all<I>` and
   `optional<all<I>>`. So `Planner p({map, log, nullptr, {}});` constructs a `Planner` with
   fakes, without an app.
-- **`keel::after<...>` doesn't go in it.** `keel::uses<A, keel::after<B>>` is a
-  `static_assert`: ordering has its own declaration, and gives no access.
+- **`keel::after<...>` doesn't go in it.** `keel::uses<A, keel::after<B>>` is the compile
+  error `OrderingInUses<C, keel::after<B>>` where the class is composed: ordering has its
+  own declaration, and gives no access.
+- **The alias is `keel::uses<...>` itself**, not a class derived from it
+  (`WrongDeclaration`). Deriving is for the traits of
+  [classes you can't change](#classes-you-cant-change).
 
 A class without `dependencies` is default-constructed, unless its dependencies are declared
 from outside ([Classes you can't change](#classes-you-cant-change)).

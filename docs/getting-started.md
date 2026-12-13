@@ -243,8 +243,8 @@ line of your code that used the app type.
 
 [Errors](errors.md) has every check, with the fix for each.
 
-Then keel computes the **construction order** from the dependency graph. The order of the
-list only breaks ties between components that don't depend on each other. More in
+Then keel computes the **construction order** from the dependency graph. The list only
+breaks ties: of the components that are ready, the earliest listed goes first. More in
 [Composing an application](composition.md).
 
 ## Mistakes the compiler can't catch

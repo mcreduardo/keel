@@ -86,7 +86,9 @@ using Flight = keel::app<keel::composition<Config, Logger, GpsUart, RadioUart, G
   `init_order()`. Its name is the compiler's spelling of the specialization (Clang:
   `keel::named<Uart, fixed_string<4>{"gps"}>`).
 - `GpsUart::instance` is the name, as a `std::string_view`.
-- `T` declares `dependencies` (and may declare the rest); `keel::named` inherits them. `T`
+- `T` declares `dependencies` (and may declare the rest); `keel::named` inherits them. A `T`
+  that declares no `dependencies` takes `keel::uses<>`: `T(keel::uses<>, std::string_view)`.
+  Without the constructor, the error is `ConstructorMismatch<keel::named<T, ...>, ...>`. `T`
   itself isn't composed.
 - `keel::named` is a small utility on top of the public declarations, not part of the
   framework: the same can be written by hand.

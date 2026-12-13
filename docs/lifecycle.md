@@ -60,8 +60,8 @@ using lifecycle = keel::stages<keel::start_stop>;  // start() and stop()
 ```
 
 - **Each stage the component lists must be one of the app's** (`StageNotInApp`), and the
-  component must be able to do it: `Stage::up(c)` and `Stage::down(c)` must compile
-  (`CannotDoStage`).
+  component must be able to do it: `Stage::up(c)` and `Stage::down(c)` must compile, and
+  `Stage::down(c)` must be `noexcept` (`CannotDoStage`).
 - **A class written for keel declares its lifecycle.** If a class declares `dependencies`,
   `ordering` or `provides`, and could do one of the app's stages (it has `start()` and
   `stop()`, say) but has no `lifecycle`, that is `UndeclaredLifecycle`: keel would never
@@ -115,7 +115,9 @@ public:
   without `home()` gets `CannotDoStage<C, Home>` and not an error deep inside `up`.
 - A stage with nothing to undo still has a `down`: `static void down(auto&) noexcept {}`.
 - `name` appears in [`timings()`](inspection-and-testing.md#timings).
-- An app has at most 64 stages.
+- A `down` that isn't `noexcept` is `CannotDoStage` for every component taking part.
+- The app lists each stage once (`DuplicateStage`) and only stages: a type without `name` is
+  `NotAStage`. An app has at most 64 stages (`TooManyStages`).
 
 ## Guarantees
 
@@ -133,9 +135,11 @@ public:
 
 "Depend on" covers required dependencies, `optional<T>` and `after<T>` when `T` is built,
 and every provider of an `all<I>` (or `optional<all<I>>`, `after<all<I>>`) of those built.
-Components with no dependency path between them keep the order of the composition's list,
-but don't rely on that: if the order matters, declare it (`keel::after<T>` if there is no
-real use).
+Between components with no dependency path between them, the order is deterministic: the
+earliest listed component that is ready (everything it depends on is done) goes first. That
+isn't the order of the list: in `composition<A, B, C>` where `A` uses `C`, the order is
+`B C A`. Don't rely on it: if the order matters, declare it (`keel::after<T>` if there is
+no real use).
 
 These guarantees hold under every [execution policy](execution-policies.md).
 
@@ -235,9 +239,13 @@ in [Patterns](patterns.md#running-until-sigint-or-sigterm).)
   (`using ServerApp = ...`) to write the parameter without templates.
 - `return app.run(&Cli::execute);` works as an exit code.
 - Calling `run` a second time, also after a failed one, throws `keel::error`.
+- `run(&C::f)` with an `f` that has both a `const` and a non-`const` overload is ambiguous
+  and doesn't compile: call it from a lambda, `[&app] { return app.get<C>().f(); }`.
 - `keel::run<AppType>(fn, externals...)` constructs the app, runs it and destroys it in one
   call (see [Composing an application](composition.md#several-compositions-in-one-program)).
-  It returns by value; a reference returned by `fn` would refer to a destroyed component.
+  It returns by value, and the app is destroyed before it returns: what `fn` returns must
+  not refer into a component. That covers references, but also pointers, spans,
+  `std::string_view`s and other views. Return a copy (`std::string`, `std::vector`).
 
 **No stage-by-stage API in production.** The app has no `start()` or `stop()`. A program
 that must wait between stages puts the wait in a component: an arm that must not home

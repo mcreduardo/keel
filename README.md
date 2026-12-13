@@ -195,20 +195,23 @@ top; the CMake build compiles all of them and runs them as tests.
 | [`introspection.cpp`](examples/introspection.cpp) | `init_order()`, `timings()`, `to_dot()` |
 | [`bundles.cpp`](examples/bundles.cpp) | `bundle`, several compositions, `require_valid`, `is_valid` |
 | [`telemetryd.cpp`](examples/telemetryd.cpp) | a small telemetry agent: several components, no god class |
-| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `44` |
+| [`compile_errors.cpp`](examples/compile_errors.cpp) | every compile-time check: build with `-DKEEL_ERROR=1` … `49` |
 
 ## Requirements
 
 - A C++20 compiler and standard library. No other dependencies. No RTTI needed;
   exceptions are used for errors (`-fno-exceptions` is not supported).
-- Developed with Apple clang 17 on macOS. CI builds and runs the tests with GCC 11 and 14,
-  Clang 15 and 21 (Ubuntu 24.04), Apple clang (macOS) and MSVC (Windows), in Debug and
-  Release, plus AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer builds
-  (Clang 18); see [the workflow](.github/workflows/ci.yml).
+- Developed with Apple clang 17 on macOS. CI builds and runs the tests with GCC 11 (Debug)
+  and GCC 14 (Debug and Release) on Ubuntu 24.04, Clang 15 (Debug) on Ubuntu 22.04, Clang 21
+  (Debug and Release) on Ubuntu 24.04, Apple clang on macOS and MSVC on Windows (Debug and
+  Release), plus Debug builds with AddressSanitizer + UndefinedBehaviorSanitizer and with
+  ThreadSanitizer (Clang 18, Ubuntu 24.04); see [the workflow](.github/workflows/ci.yml).
 - CMake 3.21 or newer to build the tests or use the CMake target.
-- MSVC's default constexpr step limit is about ten times lower than Clang's, so large
-  compositions (around a hundred components or more) will likely need
-  `/constexpr:steps1000000` there. More in [platform notes](docs/reference.md#requirements-and-platform-notes).
+- With Clang's default limits, an app of 300 components compiles and runs, including
+  `result()`, `to_dot()` and a `keel::all<I>` of 300 providers. MSVC's default constexpr
+  step limit is about ten times lower than Clang's, so large compositions (around a hundred
+  components or more) will likely need `/constexpr:steps1000000` there. More in
+  [platform notes](docs/reference.md#requirements-and-platform-notes).
 - On MSVC, most of keel's compile errors show the real types, as on GCC and Clang. A few
   (around bundles and `run(&C::f)` targets) may still show a type as an internal name.
 

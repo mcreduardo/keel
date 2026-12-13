@@ -19,7 +19,8 @@ A component is a class. It declares any of these nested aliases; all are optiona
 | `using provides = keel::implements<I...>;` | `keel::implements` | the interfaces it can be found by; it derives from each publicly |
 | `using lifecycle = keel::stages<S...>;` | `keel::stages` | the stages it takes part in |
 
-A class without `dependencies` is default-constructed. Nested aliases are inherited by
+Each alias names the kind itself, not a class derived from it (`WrongDeclaration`). A
+class without `dependencies` is default-constructed. Nested aliases are inherited by
 subclasses. Details: [Dependencies and interfaces](dependencies.md),
 [Lifecycle](lifecycle.md).
 
@@ -53,7 +54,8 @@ public:
   right accessor.
 - The constructor takes one value per entry, in order, so a test writes
   `C c({fakeA, nullptr, {}});`.
-- `keel::after<...>` as an entry is a `static_assert`.
+- `keel::after<...>` as an entry is the compile error `OrderingInUses<C, keel::after<...>>`,
+  reported where `C` is composed.
 - What it hands out stays valid for the component's life: references and pointers to
   components that outlive it, spans over arrays keel owns.
 
@@ -92,7 +94,8 @@ Whether its dependencies exist is the composition's check.
 
 A stage is a type with `static constexpr std::string_view name`, `static void up(C&)` and
 `static void down(C&) noexcept`, usually constrained with `requires` (see
-[Writing a stage](lifecycle.md#writing-a-stage)). An app has at most 64 stages.
+[Writing a stage](lifecycle.md#writing-a-stage)). An app lists each stage once
+(`DuplicateStage`), only stages (`NotAStage`), and at most 64 (`TooManyStages`).
 
 ### Composing
 
@@ -126,8 +129,12 @@ struct StorageChoice : keel::choice<DiskStorage, keel::bundle<DbStorage, Databas
 };
 ```
 
-Each option is a component, a `keel::bundle<...>` or `keel::none`. Only the option picked is
-built. Details: [Decisions at runtime](runtime-decisions.md).
+Each option is a component, a `keel::bundle<...>` or `keel::none`; a choice has 1 to 64
+options (`EmptyChoice`, `TooManyOptions`). Each parameter of `choose()` is a `const`
+reference. A choice is listed in the composition, or in a bundle listed there, and derives
+from `keel::choice<...>` publicly; choices don't nest and aren't boot components
+(`MisplacedChoice`). Only the option picked is built. Details:
+[Decisions at runtime](runtime-decisions.md).
 
 ### Execution policies
 
@@ -169,13 +176,13 @@ public:
 | `get<T>()` | a component, an external, or the one provider of an interface; `keel::error` if its option wasn't picked |
 | `find<T>()` | the same, or `nullptr` if it isn't built |
 | `init_order()` | names in construction order, externals and every option included |
-| `timings()` | one `keel::timing` per step that ran, in the order they finished |
+| `timings()` | one `keel::timing` per step that ran, in the order they finished; a later `keel::testing` step may invalidate an earlier span |
 | `to_dot()` | the dependency graph in Graphviz DOT format |
 
 | | |
 |---|---|
 | `keel::run<AppType>(fn, externals...)` | constructs `AppType(externals...)`, calls `run(fn)`, destroys it, returns the result by value |
-| `keel::testing::up<S>(app)` | brings stage `S` up; `S` must be the app's next stage (`keel::error` otherwise). Strong guarantee: if it throws, the components that finished `S` are brought down for it first |
+| `keel::testing::up<S>(app)` | brings stage `S` up; `S` must be the app's next stage, and `run()` not called yet (`keel::error` otherwise). Strong guarantee: if it throws, the components that finished `S` are brought down for it first |
 | `keel::testing::down<S>(app)` | brings stage `S` down; `S` must be the last stage up (`keel::error` otherwise) |
 
 Details: [Composing an application](composition.md), [Lifecycle](lifecycle.md),
@@ -233,13 +240,14 @@ template <class T, fixed_string Name>
 class named : public T {
 public:
     static constexpr std::string_view instance = Name.view();
-    explicit named(typename T::dependencies d);  // calls T(d, instance)
+    using dependencies = /* T::dependencies, or keel::uses<> if T declares none */;
+    explicit named(dependencies d);  // calls T(d, instance)
 };
 ```
 
-A distinct component type per instance of `T`, for several instances of one class. `T`
-declares `dependencies` and has a constructor `T(dependencies d, std::string_view
-instance)`. Built on the public declarations only. Details:
+A distinct component type per instance of `T`, for several instances of one class. `T` has
+a constructor `T(dependencies d, std::string_view instance)`; without it, the error is
+`ConstructorMismatch<keel::named<T, ...>, ...>`. Built on the public declarations only. Details:
 [Patterns](patterns.md#several-instances-of-the-same-class).
 
 ## Guarantees at a glance
@@ -275,9 +283,11 @@ instance)`. Built on the public declarations only. Details:
   Clang 15 and 21 (Linux), Apple clang and MSVC; see the README's Requirements.
 - **Threads.** The CMake target `keel::keel` links `Threads::Threads`. Copying the header
   without CMake, compile and link with `-pthread` on Linux.
-- **MSVC and large compositions.** The construction order is computed at compile time.
-  MSVC's default constexpr step limit is about ten times lower than Clang's, so compositions
-  of around a hundred components or more will likely need `/constexpr:steps1000000` there.
+- **Large compositions.** The construction order is computed at compile time. With Clang's
+  default limits, an app of 300 components compiles and runs, including
+  `Composition::result()`, `to_dot()` and a `keel::all<I>` of 300 providers. MSVC's default constexpr
+  step limit is about ten times lower than Clang's, so compositions of around a hundred
+  components or more will likely need `/constexpr:steps1000000` there.
 - **Names differ by compiler.** `keel::type_name<T>()`, `init_order()`,
   `timing::component`, `node::name`, `to_dot()` and error messages use the type name as the
   compiler spells it: anonymous namespaces, template arguments and spacing vary between
@@ -301,7 +311,7 @@ instance)`. Built on the public declarations only. Details:
 - **One instance per type.** Several instances of one class need a type each
   (`keel::named<T, "name">`, or a template with a tag).
 - **One boot stage, no nested choices, no re-choosing while running.** A choice is made
-  once, in the app's constructor.
+  once, in the app's constructor. A choice inside an option is `MisplacedChoice`.
 - **One run per app.** After `run` returns there is no second run; create a new app.
 - **Classes declared from outside get a looser check.** Their plain constructor parameters
   are checked with `std::is_constructible`, which accepts a by-value parameter (a silent
