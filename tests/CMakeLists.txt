@@ -26,7 +26,7 @@ endif()
 # The 300-component test fits the default constexpr limits of GCC and Clang 17+; MSVC and older
 # Clang need more steps.
 if(MSVC)
-    target_compile_options(keel_tests PRIVATE /constexpr:steps10000000)
+    target_compile_options(keel_tests PRIVATE /constexpr:steps10000000 /bigobj)  # Debug: many sections
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
     target_compile_options(keel_tests PRIVATE -fconstexpr-steps=10000000)
 endif()

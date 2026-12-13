@@ -136,7 +136,7 @@ TEST(a_test_hands_a_span_of_fakes) {
     HealthCheck* checks[] = {&fake, &fake};
     HealthEndpoint endpoint(HealthEndpoint::dependencies{checks});  // named: GCC 11 finds ({x}) ambiguous
     CHECK((namesOf(endpoint.checks()) == std::vector<std::string>{"fake", "fake"}));
-    PluginMenu menu({std::span<Plugin* const>{}});
+    PluginMenu menu(PluginMenu::dependencies{std::span<Plugin* const>{}});  // named: GCC 11 finds ({x}) ambiguous
     CHECK(menu.entries() == 0);
 }
 
