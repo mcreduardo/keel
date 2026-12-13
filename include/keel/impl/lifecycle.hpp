@@ -29,7 +29,7 @@ class Worker {
 public:
     Worker() {
         if (testHooks.beforeThread != nullptr) testHooks.beforeThread();
-        thread_ = std::thread([this] { loop(); });
+        thread_ = std::thread(&Worker::loop, this);  // no lambda: GCC 11 adds an error to a failed build
     }
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
@@ -181,7 +181,7 @@ private:
         for (std::size_t h = 0; h < count; ++h) {
             try {
                 if (testHooks.beforeThread != nullptr) testHooks.beforeThread();
-                helpers_.emplace_back([this] { take(false); });
+                helpers_.emplace_back(&Schedule::takeAsHelper, this);  // no lambda: as in Worker
             } catch (...) {
                 break;  // fewer helpers: the calling thread takes the rest
             }
@@ -203,6 +203,8 @@ private:
         ++s.finished_;
         s.changed_.notify_all();
     }
+
+    void takeAsHelper() { take(false); }
 
     // The calling thread takes local and pool steps, a helper pool steps only.
     void take(bool calling) {
